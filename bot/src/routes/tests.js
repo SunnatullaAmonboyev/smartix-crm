@@ -10,6 +10,7 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+// 1. Barcha testlar ro'yxatini olish
 router.get('/', requireRole('admin', 'teacher'), async (req, res) => {
   const { data, error } = await supabase
     .from('online_tests')
@@ -21,6 +22,7 @@ router.get('/', requireRole('admin', 'teacher'), async (req, res) => {
   res.json({ tests: data });
 });
 
+// 2. Yangi test yaratish va Kanal + Bot foydalanuvchilariga e'lon qilish
 router.post('/', requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const { title, answer_key, starts_at, ends_at, announce = true } = req.body || {};
@@ -87,6 +89,7 @@ router.post('/', requireRole('admin', 'teacher'), async (req, res) => {
   }
 });
 
+// 3. Test hisoboti (qatnashchilar, ball va sarflangan vaqt)
 router.get('/:id/report', requireRole('admin', 'teacher'), async (req, res) => {
   const { data: submissions, error } = await supabase
     .from('test_submissions')
@@ -99,6 +102,7 @@ router.get('/:id/report', requireRole('admin', 'teacher'), async (req, res) => {
   res.json({ totalParticipants: submissions.length, submissions });
 });
 
+// 4. Oylik reyting (Test ballari + Referal +20 ball)
 router.get('/monthly/leaderboard', requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const startOfMonth = `${new Date().toISOString().slice(0, 7)}-01T00:00:00.000Z`;
