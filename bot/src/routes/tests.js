@@ -1,5 +1,4 @@
-﻿@'
-const express = require('express');
+﻿const express = require('express');
 const supabase = require('../config/supabase');
 const { authMiddleware, requireRole } = require('../middleware/auth');
 const { logAudit } = require('../utils/audit');
