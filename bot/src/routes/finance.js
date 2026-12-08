@@ -6,11 +6,27 @@ const { logAudit } = require('../utils/audit');
 const router = express.Router();
 router.use(authMiddleware);
 
-// Oylik to'lovlar jadvali (Tarteeb uslubida)
+function isValidAmount(val) {
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0 && num <= 100000000;
+}
+
+// Oylik to'lovlar jadvali (O'qituvchi faqat o'z guruhini ko'radi)
 router.get('/monthly-payments', requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const { group_id, month } = req.query;
     if (!group_id) return res.status(400).json({ error: 'Guruh tanlanmagan' });
+
+    if (req.user.role === 'teacher') {
+      const { data: grp } = await supabase
+        .from('groups')
+        .select('teacher_id')
+        .eq('id', group_id)
+        .maybeSingle();
+      if (!grp || grp.teacher_id !== req.user.id) {
+        return res.status(403).json({ error: 'Bu guruh sizga biriktirilmagan' });
+      }
+    }
 
     const monthStr = month || new Date().toISOString().slice(0, 7);
     const [year, mon] = monthStr.split('-').map(Number);
@@ -65,18 +81,62 @@ router.get('/monthly-payments', requireRole('admin', 'teacher'), async (req, res
 
     res.json({ month: monthStr, total, rows });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Monthly payments xatosi:', err.message);
+    res.status(500).json({ error: 'To‘lovlar jadvalini yuklashda xatolik' });
   }
 });
 
-// Jadvaldan to'lovni tezkor kiritish va tasdiqlash (faqat Admin)
+// Jadvaldan to'lovni tezkor kiritish (qayta saqlashda sikl 2 marta oshmaydi!)
 router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
   try {
     const { student_id, group_id, amount, paid_date, auto_notify = true } = req.body || {};
-    if (!student_id || !group_id || !amount || Number(amount) <= 0) {
-      return res.status(400).json({ error: 'O‘quvchi, guruh va musbat summa majburiy' });
+    if (!student_id || !group_id || !isValidAmount(amount)) {
+      return res.status(400).json({ error: 'O‘quvchi, guruh va to‘g‘ri summa majburiy' });
     }
 
+    const cleanDate = paid_date || new Date().toISOString().slice(0, 10);
+    const monthStr = cleanDate.slice(0, 7);
+    const [year, mon] = monthStr.split('-').map(Number);
+    const lastDay = new Date(year, mon, 0).getDate();
+    const startTs = `${monthStr}-01T00:00:00.000Z`;
+    const endTs = `${monthStr}-${String(lastDay).padStart(2, '0')}T23:59:59.999Z`;
+
+    // Shu oy uchun tasdiqlangan to'lov bor-yo'qligini tekshirish
+    const { data: existingMonthPay } = await supabase
+      .from('payments')
+      .select('id, cycle_number')
+      .eq('student_id', student_id)
+      .eq('group_id', group_id)
+      .eq('status', 'confirmed')
+      .gte('paid_at', startTs)
+      .lte('paid_at', endTs)
+      .maybeSingle();
+
+    const paidAt = `${cleanDate}T12:00:00.000Z`;
+
+    if (existingMonthPay) {
+      // Mavjud to'lovni tahrirlash: siklni qayta oshirmaymiz!
+      const { data: updated, error: updErr } = await supabase
+        .from('payments')
+        .update({ amount: Number(amount), paid_at: paidAt })
+        .eq('id', existingMonthPay.id)
+        .select()
+        .single();
+
+      if (updErr) throw updErr;
+
+      await logAudit({
+        userId: req.user.id,
+        action: 'PAYMENT_UPDATED',
+        entity: 'payments',
+        entityId: updated.id,
+        details: { student_id, amount: Number(amount), paid_date: cleanDate },
+      });
+
+      return res.json({ payment: updated, updated: true });
+    }
+
+    // Yangi to'lov: siklni olamiz va +1 qilamiz
     const { data: enrollment } = await supabase
       .from('enrollments')
       .select('current_cycle')
@@ -85,7 +145,6 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
       .maybeSingle();
 
     const cycleNumber = enrollment ? enrollment.current_cycle : 1;
-    const paidAt = paid_date ? `${paid_date}T12:00:00.000Z` : new Date().toISOString();
 
     const { data: payment, error } = await supabase
       .from('payments')
@@ -127,7 +186,7 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
         amount: Number(amount),
         payment_method: 'cash',
         description: `${payment.students?.full_name || ''} — ${payment.groups?.name || ''}`,
-        transaction_date: paid_date || new Date().toISOString().slice(0, 10),
+        transaction_date: cleanDate,
         created_by: req.user.id,
       },
     ]);
@@ -142,7 +201,7 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
         `🎓 O‘quvchi: ${payment.students.full_name}\n` +
         `📚 Guruh: ${payment.groups?.name || ''}\n` +
         `💵 Summa: ${Number(amount).toLocaleString()} so‘m\n` +
-        `📅 Sana: ${paid_date || new Date().toISOString().slice(0, 10)}`;
+        `📅 Sana: ${cleanDate}`;
       for (const chatId of chatIds) {
         bot.telegram.sendMessage(chatId, msg).catch(() => {});
       }
@@ -153,16 +212,17 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
       action: 'PAYMENT_QUICK_SAVED',
       entity: 'payments',
       entityId: payment.id,
-      details: { student_id, amount, paid_date },
+      details: { student_id, amount: Number(amount), paid_date: cleanDate },
     });
 
     res.json({ payment });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Quick-save xatosi:', err.message);
+    res.status(500).json({ error: 'To‘lovni saqlashda xatolik yuz berdi' });
   }
 });
 
-// Tanlangan qarzdor o'quvchilarning ota-onasiga To'lov so'rash xabarini yuborish
+// Qarzdorlarga To'lov so'rash xabarini yuborish
 router.post('/payments/request', requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const { student_ids = [], group_id } = req.body || {};
@@ -205,7 +265,8 @@ router.post('/payments/request', requireRole('admin', 'teacher'), async (req, re
 
     res.json({ sentCount });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    console.error('Payment request xatosi:', err.message);
+    res.status(500).json({ error: 'Eslatma yuborishda xatolik' });
   }
 });
 
@@ -238,7 +299,7 @@ router.get('/payments', async (req, res) => {
     if (error) throw error;
     res.json({ payments: data });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'To‘lovlar ro‘yxatini olishda xatolik' });
   }
 });
 
@@ -246,8 +307,8 @@ router.get('/payments', async (req, res) => {
 router.post('/payments', async (req, res) => {
   try {
     const { student_id, group_id, amount, payment_method = 'card', receipt_note = '' } = req.body || {};
-    if (!student_id || !group_id || !amount) {
-      return res.status(400).json({ error: 'O‘quvchi, guruh va summa majburiy' });
+    if (!student_id || !group_id || !isValidAmount(amount)) {
+      return res.status(400).json({ error: 'O‘quvchi, guruh va to‘g‘ri summa majburiy' });
     }
 
     const { data: enrollment } = await supabase
@@ -287,12 +348,12 @@ router.post('/payments', async (req, res) => {
       action: 'PAYMENT_SUBMITTED',
       entity: 'payments',
       entityId: payment.id,
-      details: { student_id, group_id, amount, cycleNumber },
+      details: { student_id, group_id, amount: Number(amount), cycleNumber },
     });
 
     res.status(201).json({ payment });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'To‘lov kiritishda xatolik' });
   }
 });
 
@@ -368,7 +429,7 @@ router.post('/payments/:id/confirm', requireRole('admin'), async (req, res) => {
 
     res.json({ payment: confirmed });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'To‘lovni tasdiqlashda xatolik' });
   }
 });
 
@@ -376,8 +437,8 @@ router.post('/payments/:id/confirm', requireRole('admin'), async (req, res) => {
 router.post('/transactions', requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const { type, scope = 'center', category, amount, payment_method = 'cash', description = '', transaction_date } = req.body || {};
-    if (!['income', 'expense'].includes(type) || !category || !amount) {
-      return res.status(400).json({ error: 'Tur, kategoriya va summa majburiy' });
+    if (!['income', 'expense'].includes(type) || !category || !isValidAmount(amount)) {
+      return res.status(400).json({ error: 'Tur, kategoriya va to‘g‘ri summa majburiy' });
     }
 
     const { data, error } = await supabase
@@ -404,12 +465,12 @@ router.post('/transactions', requireRole('admin', 'teacher'), async (req, res) =
       action: 'TRANSACTION_CREATED',
       entity: 'transactions',
       entityId: data.id,
-      details: { type, scope, category, amount },
+      details: { type, scope, category, amount: Number(amount) },
     });
 
     res.status(201).json({ transaction: data });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'Amaliyotni saqlashda xatolik' });
   }
 });
 
@@ -462,7 +523,7 @@ router.get('/summary', requireRole('admin', 'teacher'), async (req, res) => {
       recentTransactions: txs.slice(0, 20),
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: 'Hisobotni olishda xatolik' });
   }
 });
 
