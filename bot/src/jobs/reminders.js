@@ -1,8 +1,12 @@
 const cron = require('node-cron');
 const supabase = require('../config/supabase');
 
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
 function startReminderJob(bot) {
-  // Har kuni Toshkent vaqti bilan soat 09:00 da ishga tushadi
+  // 1. Har kuni 09:00 da 13 darslik to'lov eslatmasi
   cron.schedule(
     '0 9 * * *',
     async () => {
@@ -21,7 +25,6 @@ function startReminderJob(bot) {
           const remaining = total - enr.lessons_attended_in_cycle;
           if (remaining > 3) continue;
 
-          // Shu sikl uchun tasdiqlangan to'lov bor-yo'qligini tekshirish
           const { data: paid } = await supabase
             .from('payments')
             .select('id')
@@ -51,6 +54,127 @@ function startReminderJob(bot) {
         }
       } catch (err) {
         console.error('Eslatma taymeri xatosi:', err.message);
+      }
+    },
+    { timezone: 'Asia/Tashkent' }
+  );
+
+  // 2. Har daqiqada tugagan onlayn testlarni tekshirib Top-10 e'lon qilish
+  cron.schedule('* * * * *', async () => {
+    try {
+      const nowIso = new Date().toISOString();
+      const { data: expiredTests } = await supabase
+        .from('online_tests')
+        .select('*')
+        .eq('status', 'active')
+        .eq('results_published', false)
+        .lte('ends_at', nowIso);
+
+      if (!expiredTests || expiredTests.length === 0) return;
+
+      for (const test of expiredTests) {
+        // Takroriy yuborilmasligi uchun darhol belgilash
+        await supabase
+          .from('online_tests')
+          .update({ status: 'finished', results_published: true })
+          .eq('id', test.id);
+
+        const { data: subs } = await supabase
+          .from('test_submissions')
+          .select('*')
+          .eq('test_id', test.id)
+          .order('score', { ascending: false })
+          .order('duration_seconds', { ascending: true });
+
+        const list = subs || [];
+        const top10 = list.slice(0, 10);
+        const topLines =
+          top10.length > 0
+            ? top10
+                .map(
+                  (s, i) =>
+                    `${i + 1}. ${s.student_name} — ${s.score} ball (${s.correct_count}/${test.question_count}, ${s.duration_seconds}s)`
+                )
+                .join('\n')
+            : 'Hali hech kim qatnashmadi.';
+
+        const channelName = process.env.CHANNEL_USERNAME
+          ? `@${process.env.CHANNEL_USERNAME.replace(/^@/, '')}`
+          : '@SMARTIX_CENTER';
+
+        const reportMsg =
+          `🏁 TEST YAKUNLANDI: ${test.title}\n` +
+          `👥 Jami qatnashchilar: ${list.length} ta\n\n` +
+          `🏆 TOP-10 NATIJALAR:\n${topLines}\n\n` +
+          `📢 Keyingi testlar va sovrinlar: ${channelName}`;
+
+        if (process.env.CHANNEL_ID) {
+          bot.telegram.sendMessage(process.env.CHANNEL_ID, reportMsg).catch(() => {});
+        }
+
+        const adminId = String(process.env.ADMIN_TELEGRAM_ID || '').split(',')[0].trim();
+        if (adminId) {
+          bot.telegram.sendMessage(adminId, reportMsg).catch(() => {});
+        }
+
+        const { data: users } = await supabase.from('bot_users').select('telegram_id');
+        for (const u of users || []) {
+          bot.telegram.sendMessage(u.telegram_id, reportMsg).catch(() => {});
+          await sleep(40);
+        }
+      }
+    } catch (err) {
+      console.error('Test natija taymeri xatosi:', err.message);
+    }
+  });
+
+  // 3. Har oyning oxirgi kuni soat 21:00 da Oylik G'olibni e'lon qilish
+  cron.schedule(
+    '0 21 28-31 * *',
+    async () => {
+      try {
+        const now = new Date();
+        const tomorrow = new Date(now);
+        tomorrow.setDate(now.getDate() + 1);
+        if (tomorrow.getDate() !== 1) return; // Faqat oyning eng oxirgi kuni
+
+        const startOfMonth = `${now.toISOString().slice(0, 7)}-01T00:00:00.000Z`;
+        const [{ data: users }, { data: subs }] = await Promise.all([
+          supabase.from('bot_users').select('telegram_id, full_name, referral_count, bonus_points'),
+          supabase.from('test_submissions').select('telegram_id, score').gte('submitted_at', startOfMonth),
+        ]);
+
+        const scoreMap = {};
+        for (const s of subs || []) {
+          scoreMap[s.telegram_id] = (scoreMap[s.telegram_id] || 0) + Number(s.score || 0);
+        }
+
+        const board = (users || [])
+          .map((u) => ({
+            name: u.full_name,
+            total: (scoreMap[u.telegram_id] || 0) + (u.bonus_points || 0),
+          }))
+          .sort((a, b) => b.total - a.total)
+          .slice(0, 10);
+
+        if (board.length === 0) return;
+
+        const lines = board.map((b, i) => `${i + 1}. ${b.name} — ${b.total} ball`).join('\n');
+        const msg =
+          `👑 OYNING ENG YAXSHI O‘QUVCHISI VA TOP-10!\n\n` +
+          `🥇 Oy g‘olibi: ${board[0].name} (${board[0].total} ball)\n\n` +
+          `📊 Umumiy oylik reyting (Test + Referal ballari):\n${lines}\n\n` +
+          `📢 @SMARTIX_CENTER`;
+
+        if (process.env.CHANNEL_ID) {
+          bot.telegram.sendMessage(process.env.CHANNEL_ID, msg).catch(() => {});
+        }
+        for (const u of users || []) {
+          bot.telegram.sendMessage(u.telegram_id, msg).catch(() => {});
+          await sleep(40);
+        }
+      } catch (err) {
+        console.error('Oylik reyting xatosi:', err.message);
       }
     },
     { timezone: 'Asia/Tashkent' }

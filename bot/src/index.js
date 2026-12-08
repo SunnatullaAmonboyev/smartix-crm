@@ -8,6 +8,7 @@ const crmRoutes = require('./routes/crm');
 const attendanceRoutes = require('./routes/attendance');
 const financeRoutes = require('./routes/finance');
 const lmsRoutes = require('./routes/lms');
+const testRoutes = require('./routes/tests');
 
 const { registerBotHandlers } = require('./bot/handlers');
 const { startReminderJob } = require('./jobs/reminders');
@@ -30,6 +31,7 @@ app.use('/api/crm', crmRoutes);
 app.use('/api/attendance', attendanceRoutes);
 app.use('/api/finance', financeRoutes);
 app.use('/api/lms', lmsRoutes);
+app.use('/api/tests', testRoutes);
 
 // Bot va eslatma taymerini ulash
 registerBotHandlers(bot);
