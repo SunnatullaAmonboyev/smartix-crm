@@ -5,6 +5,7 @@ import {
   CalendarCheck,
   CreditCard,
   BookOpen,
+  Trophy,
   Plus,
   Pencil,
   Trash2,
@@ -52,6 +53,17 @@ export default function App() {
   const [payEdits, setPayEdits] = useState({});
   const [selectedDebtors, setSelectedDebtors] = useState([]);
   const [autoNotify, setAutoNotify] = useState(true);
+
+  // Onlayn Testlar & Oylik Reyting
+  const [tests, setTests] = useState([]);
+  const [testForm, setTestForm] = useState({
+    title: '',
+    answer_key: '',
+    starts_at: new Date().toISOString().slice(0, 16),
+    ends_at: new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 16),
+  });
+  const [activeReport, setActiveReport] = useState(null);
+  const [leaderboard, setLeaderboard] = useState([]);
 
   const [search, setSearch] = useState('');
   const [editingStudentId, setEditingStudentId] = useState(null);
@@ -101,7 +113,21 @@ export default function App() {
       if (tab === 'attendance') loadMonthlyAttendance(selectedGroupId, attMonth);
       if (tab === 'payments') loadMonthlyPayments(selectedGroupId, payMonth);
     }
+    if ((role === 'admin' || role === 'teacher') && tab === 'tests') {
+      loadTestsAndBoard();
+    }
   }, [tab, selectedGroupId, attMonth, payMonth, role]);
+
+  async function loadTestsAndBoard() {
+    try {
+      const [tRes, lRes] = await Promise.all([
+        apiRequest('/tests'),
+        apiRequest('/tests/monthly/leaderboard'),
+      ]);
+      if (tRes.tests) setTests(tRes.tests);
+      if (lRes.leaderboard) setLeaderboard(lRes.leaderboard);
+    } catch {}
+  }
 
   async function loadMonthlyAttendance(groupId, month) {
     try {
@@ -306,7 +332,6 @@ export default function App() {
     }
   }
 
-  // Oylik jadval katakchasini bosganda: ? -> keldi -> kelmadi -> sababli
   async function toggleDayAttendance(studentId, day) {
     const dateStr = `${attMonth}-${String(day).padStart(2, '0')}`;
     const current = attGridData.grid?.[dateStr]?.[studentId];
@@ -336,7 +361,6 @@ export default function App() {
     }
   }
 
-  // Jadvaldan to'lovni saqlash
   async function handleQuickSavePayment(studentId) {
     const edit = payEdits[studentId];
     if (!edit || !edit.amount || Number(edit.amount) <= 0) {
@@ -361,7 +385,6 @@ export default function App() {
     }
   }
 
-  // Qarzdorlarga Telegramdan To'lov so'rash
   async function handleRequestPayments() {
     if (selectedDebtors.length === 0) return notify('Avval qarzdorlarni belgilang');
     try {
@@ -371,6 +394,33 @@ export default function App() {
       });
       notify(`Telegram orqali ${res.sentCount} ta ota-onaga to‘lov eslatmasi yuborildi!`);
       setSelectedDebtors([]);
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleCreateTest(e) {
+    e.preventDefault();
+    if (!testForm.title.trim() || !testForm.answer_key.trim()) return;
+    try {
+      await apiRequest('/tests', { method: 'POST', body: JSON.stringify(testForm) });
+      setTestForm({
+        title: '',
+        answer_key: '',
+        starts_at: new Date().toISOString().slice(0, 16),
+        ends_at: new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 16),
+      });
+      notify('Onlayn test yaratildi va bot/kanalga e’lon qilindi!');
+      await loadTestsAndBoard();
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  async function handleViewReport(testId) {
+    try {
+      const res = await apiRequest(`/tests/${testId}/report`);
+      setActiveReport({ testId, ...res });
     } catch (err) {
       notify(err.message);
     }
@@ -522,6 +572,9 @@ export default function App() {
             <button className={`nav-tab ${tab === 'payments' ? 'active' : ''}`} onClick={() => setTab('payments')}>
               <CreditCard size={16} /> To‘lovlar
             </button>
+            <button className={`nav-tab ${tab === 'tests' ? 'active' : ''}`} onClick={() => setTab('tests')}>
+              <Trophy size={16} /> Onlayn Testlar
+            </button>
             <button className={`nav-tab ${tab === 'lms' ? 'active' : ''}`} onClick={() => setTab('lms')}>
               <BookOpen size={16} /> LMS Darsliklar
             </button>
@@ -654,24 +707,32 @@ export default function App() {
                 <input className="input" style={{ width: 190 }} placeholder="Ism yoki 4 xonali ID..." value={search} onChange={(e) => setSearch(e.target.value)} />
               </div>
             </div>
-            {filteredStudents.map((s) => (
-              <div className="list-item" key={s.id}>
-                <div>
-                  <div style={{ fontWeight: 600 }}>{s.full_name} <span className="badge badge-gold">ID: {s.student_code}</span></div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {s.school || '-'} · {s.grade || '-'} · Oila raqamlari: {(s.contacts || []).length} ta
+            {filteredStudents.map((s) => {
+              const linkedCount = (s.contacts || []).filter((c) => c.telegram_chat_id).length;
+              return (
+                <div className="list-item" key={s.id}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>
+                      {s.full_name} <span className="badge badge-gold">ID: {s.student_code}</span>{' '}
+                      <span className={`badge ${linkedCount > 0 ? 'badge-green' : 'badge-amber'}`}>
+                        {linkedCount > 0 ? `📱 Botga ulangan (${linkedCount})` : '⏳ Botga ulanmagan'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                      {s.school || '-'} · {s.grade || '-'} · Oila raqamlari: {(s.contacts || []).length} ta
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button className="btn btn-ghost btn-sm" onClick={() => { setEditingStudentId(s.id); setStudentForm({ ...studentForm, full_name: s.full_name, phone: s.phone || '', school: s.school || '', grade: s.grade || '', group_id: s.group_id || '' }); }}>
+                      <Pencil size={13} />
+                    </button>
+                    {role === 'admin' && (
+                      <button className="btn btn-danger btn-sm" onClick={() => handleDeleteStudent(s.id)}><Trash2 size={13} /></button>
+                    )}
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button className="btn btn-ghost btn-sm" onClick={() => { setEditingStudentId(s.id); setStudentForm({ ...studentForm, full_name: s.full_name, phone: s.phone || '', school: s.school || '', grade: s.grade || '', group_id: s.group_id || '' }); }}>
-                    <Pencil size={13} />
-                  </button>
-                  {role === 'admin' && (
-                    <button className="btn btn-danger btn-sm" onClick={() => handleDeleteStudent(s.id)}><Trash2 size={13} /></button>
-                  )}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {role === 'admin' && (
@@ -724,7 +785,7 @@ export default function App() {
         </>
       )}
 
-      {/* 3. DAVOMAT — TARTEEB USLUBIDAGI 1-31 KUNLIK JADVAL */}
+      {/* 3. DAVOMAT */}
       {tab === 'attendance' && (role === 'admin' || role === 'teacher') && (
         <div className="card">
           <div className="card-header">
@@ -778,7 +839,7 @@ export default function App() {
         </div>
       )}
 
-      {/* 4. TO'LOVLAR — TARTEEB USLUBIDAGI JADVAL */}
+      {/* 4. TO'LOVLAR */}
       {tab === 'payments' && (role === 'admin' || role === 'teacher') && (
         <div className="card">
           <div className="card-header">
@@ -872,7 +933,69 @@ export default function App() {
         </div>
       )}
 
-      {/* 5. LMS VA OTA-ONA / O'QUVCHI */}
+      {/* 5. ONLAYN TESTLAR & OYLIK REYTING */}
+      {tab === 'tests' && (role === 'admin' || role === 'teacher') && (
+        <>
+          <div className="card">
+            <div className="card-header"><div className="card-title">Yangi onlayn test e’lon qilish</div></div>
+            <form onSubmit={handleCreateTest}>
+              <div className="form-grid">
+                <input className="input" placeholder="Test nomi (masalan: Dekabr 1-hafta)" value={testForm.title} onChange={(e) => setTestForm({ ...testForm, title: e.target.value })} />
+                <input className="input" placeholder="To‘g‘ri javoblar (masalan: ABCDABCD)" value={testForm.answer_key} onChange={(e) => setTestForm({ ...testForm, answer_key: e.target.value })} />
+                <input className="input" type="datetime-local" value={testForm.starts_at} onChange={(e) => setTestForm({ ...testForm, starts_at: e.target.value })} />
+                <input className="input" type="datetime-local" value={testForm.ends_at} onChange={(e) => setTestForm({ ...testForm, ends_at: e.target.value })} />
+              </div>
+              <button className="btn btn-gold" type="submit"><Send size={15} /> Testni boshlash (Kanal va Botga boradi)</button>
+            </form>
+          </div>
+
+          <div className="card">
+            <div className="card-header"><div className="card-title">Testlar va hisobotlar</div></div>
+            {tests.map((t) => (
+              <div className="list-item" key={t.id}>
+                <div>
+                  <div style={{ fontWeight: 600 }}>
+                    {t.title} <span className={`badge ${t.status === 'active' ? 'badge-green' : 'badge-blue'}`}>{t.status === 'active' ? 'Faol' : 'Tugagan'}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                    {t.question_count} ta savol · Qatnashdi: {t.test_submissions?.[0]?.count || 0} ta
+                  </div>
+                </div>
+                <button className="btn btn-ghost btn-sm" onClick={() => handleViewReport(t.id)}>Hisobot</button>
+              </div>
+            ))}
+          </div>
+
+          {activeReport && (
+            <div className="card" style={{ borderColor: 'var(--border-gold)' }}>
+              <div className="card-header">
+                <div className="card-title">Test hisoboti (Jami: {activeReport.totalParticipants} ta)</div>
+              </div>
+              {activeReport.submissions.map((sub, i) => (
+                <div className="list-item" key={sub.id}>
+                  <span>{i + 1}. {sub.student_name}</span>
+                  <span className="badge badge-gold">{sub.score} ball ({sub.correct_count} to‘g‘ri · {sub.duration_seconds}s)</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="card">
+            <div className="card-header"><div className="card-title">Oylik Umumiy Reyting (Test + Referal +20 ball)</div></div>
+            {leaderboard.map((u, i) => (
+              <div className="list-item" key={u.telegram_id}>
+                <div>
+                  <div style={{ fontWeight: 600 }}>{i + 1}. {u.full_name}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Test: {u.test_points} · Referal ({u.referral_count} ta): +{u.bonus_points}</div>
+                </div>
+                <span className="badge badge-gold">{u.total_points} ball</span>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+
+      {/* 6. LMS VA OTA-ONA / O'QUVCHI */}
       {(tab === 'lms' || (role !== 'admin' && role !== 'teacher')) && (
         <>
           {(role === 'parent' || role === 'student') && (
