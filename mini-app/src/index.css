@@ -339,3 +339,105 @@ body {
     grid-template-columns: 80px 1fr 75px;
   }
 }
+/* Tarteeb uslubidagi oylik 1-31 kunlik davomat va to'lovlar jadvali */
+.grid-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+}
+
+.att-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.att-table th,
+.att-table td {
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--border);
+  text-align: center;
+  white-space: nowrap;
+}
+
+.att-table th {
+  background: var(--bg-navy);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.att-sticky {
+  position: sticky;
+  left: 0;
+  background: var(--bg-card);
+  z-index: 2;
+  text-align: left !important;
+  padding: 8px 10px !important;
+  min-width: 150px;
+  border-right: 1px solid var(--border);
+}
+
+.att-cell {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.1s;
+}
+
+.att-cell:active {
+  transform: scale(0.92);
+}
+
+.att-cell.keldi {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.att-cell.kelmadi {
+  background: var(--red-soft);
+  color: var(--red);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.att-cell.sababli {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.att-cell.empty {
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+}
+
+.pay-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.pay-table th,
+.pay-table td {
+  padding: 10px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.pay-table th {
+  color: var(--text-muted);
+  font-size: 12px;
+  background: var(--bg-navy);
+}
+
+.pay-row-unpaid {
+  background: rgba(239, 68, 68, 0.12);
+}

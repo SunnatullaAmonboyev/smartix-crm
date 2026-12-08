@@ -8,11 +8,12 @@ import {
   Plus,
   Pencil,
   Trash2,
-  CheckCircle2,
   Search,
   ShieldCheck,
   Lock,
   LogOut,
+  Send,
+  Save,
 } from 'lucide-react';
 import { apiRequest, loginWithTelegram, loginWithPassword, restoreSession, logout } from './api';
 
@@ -36,10 +37,21 @@ export default function App() {
   const [teachers, setTeachers] = useState([]);
   const [groups, setGroups] = useState([]);
   const [students, setStudents] = useState([]);
-  const [payments, setPayments] = useState([]);
   const [transactions, setTransactions] = useState([]);
   const [myAttendance, setMyAttendance] = useState([]);
   const [lms, setLms] = useState([]);
+
+  // Oylik davomat (Tarteeb jadvali)
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const [attMonth, setAttMonth] = useState(currentMonth);
+  const [attGridData, setAttGridData] = useState({ daysInMonth: 31, students: [], grid: {} });
+
+  // Oylik to'lovlar (Tarteeb jadvali)
+  const [payMonth, setPayMonth] = useState(currentMonth);
+  const [payData, setPayData] = useState({ total: 0, rows: [] });
+  const [payEdits, setPayEdits] = useState({});
+  const [selectedDebtors, setSelectedDebtors] = useState([]);
+  const [autoNotify, setAutoNotify] = useState(true);
 
   const [search, setSearch] = useState('');
   const [editingStudentId, setEditingStudentId] = useState(null);
@@ -84,23 +96,54 @@ export default function App() {
     initAuth();
   }, []);
 
+  useEffect(() => {
+    if ((role === 'admin' || role === 'teacher') && selectedGroupId) {
+      if (tab === 'attendance') loadMonthlyAttendance(selectedGroupId, attMonth);
+      if (tab === 'payments') loadMonthlyPayments(selectedGroupId, payMonth);
+    }
+  }, [tab, selectedGroupId, attMonth, payMonth, role]);
+
+  async function loadMonthlyAttendance(groupId, month) {
+    try {
+      const res = await apiRequest(`/attendance/month?group_id=${groupId}&month=${month}`);
+      setAttGridData(res);
+    } catch {}
+  }
+
+  async function loadMonthlyPayments(groupId, month) {
+    try {
+      const res = await apiRequest(`/finance/monthly-payments?group_id=${groupId}&month=${month}`);
+      setPayData(res);
+      const grp = groups.find((g) => g.id === groupId);
+      const defaultFee = grp ? String(grp.monthly_fee || 0) : '0';
+      const initialEdits = {};
+      for (const r of res.rows || []) {
+        initialEdits[r.student_id] = {
+          amount: r.amount > 0 ? String(r.amount) : defaultFee,
+          paid_date: r.paid_date || new Date().toISOString().slice(0, 10),
+        };
+      }
+      setPayEdits(initialEdits);
+      setSelectedDebtors([]);
+    } catch {}
+  }
+
   async function loadLiveData(userRole) {
     try {
       const subRes = await apiRequest('/crm/subjects');
       if (subRes.subjects) {
         setSubjects(subRes.subjects);
         if (subRes.subjects[0]) {
-          setGroupForm((g) => ({ ...g, subject_id: subRes.subjects[0].id }));
-          setLmsForm((l) => ({ ...l, subject_id: subRes.subjects[0].id }));
+          setGroupForm((g) => ({ ...g, subject_id: g.subject_id || subRes.subjects[0].id }));
+          setLmsForm((l) => ({ ...l, subject_id: l.subject_id || subRes.subjects[0].id }));
         }
       }
 
       if (userRole === 'admin' || userRole === 'teacher') {
-        const [stuRes, grpRes, finRes, payRes, lmsRes] = await Promise.all([
+        const [stuRes, grpRes, finRes, lmsRes] = await Promise.all([
           apiRequest('/crm/students'),
           apiRequest('/crm/groups'),
           apiRequest('/finance/summary'),
-          apiRequest('/finance/payments'),
           apiRequest('/lms/materials'),
         ]);
         if (stuRes.students) {
@@ -115,26 +158,23 @@ export default function App() {
         if (grpRes.groups) {
           setGroups(grpRes.groups);
           if (grpRes.groups[0]) {
-            setSelectedGroupId(grpRes.groups[0].id);
-            setStudentForm((sf) => ({ ...sf, group_id: grpRes.groups[0].id }));
+            setSelectedGroupId((prev) => prev || grpRes.groups[0].id);
+            setStudentForm((sf) => ({ ...sf, group_id: sf.group_id || grpRes.groups[0].id }));
           }
         }
         if (finRes.recentTransactions) setTransactions(finRes.recentTransactions);
-        if (payRes.payments) setPayments(payRes.payments);
         if (lmsRes.materials) setLms(lmsRes.materials);
         if (userRole === 'admin') {
           const tRes = await apiRequest('/crm/teachers');
           if (tRes.teachers) setTeachers(tRes.teachers);
         }
       } else {
-        const [attRes, matRes, payRes] = await Promise.all([
+        const [attRes, matRes] = await Promise.all([
           apiRequest('/attendance/my'),
           apiRequest('/lms/materials'),
-          apiRequest('/finance/payments'),
         ]);
         if (attRes.records) setMyAttendance(attRes.records);
         if (matRes.materials) setLms(matRes.materials);
-        if (payRes.payments) setPayments(payRes.payments);
       }
     } catch (err) {
       notify(err.message);
@@ -266,24 +306,71 @@ export default function App() {
     }
   }
 
-  async function markAttendance(studentId, status) {
+  // Oylik jadval katakchasini bosganda: ? -> keldi -> kelmadi -> sababli
+  async function toggleDayAttendance(studentId, day) {
+    const dateStr = `${attMonth}-${String(day).padStart(2, '0')}`;
+    const current = attGridData.grid?.[dateStr]?.[studentId];
+    const nextStatus = !current ? 'keldi' : current === 'keldi' ? 'kelmadi' : current === 'kelmadi' ? 'sababli' : 'keldi';
+
     try {
+      setAttGridData((prev) => ({
+        ...prev,
+        grid: {
+          ...prev.grid,
+          [dateStr]: { ...(prev.grid[dateStr] || {}), [studentId]: nextStatus },
+        },
+      }));
+
       await apiRequest('/attendance/mark', {
         method: 'POST',
-        body: JSON.stringify({ group_id: selectedGroupId, records: [{ student_id: studentId, status }] }),
+        body: JSON.stringify({
+          group_id: selectedGroupId,
+          lesson_date: dateStr,
+          records: [{ student_id: studentId, status: nextStatus }],
+          send_notify: true,
+        }),
       });
-      notify(`Davomat saqlandi: ${status.toUpperCase()}`);
+      notify(`${dateStr}: ${nextStatus.toUpperCase()} saqlandi va Telegramga yuborildi`);
+    } catch (err) {
+      notify(err.message);
+    }
+  }
+
+  // Jadvaldan to'lovni saqlash
+  async function handleQuickSavePayment(studentId) {
+    const edit = payEdits[studentId];
+    if (!edit || !edit.amount || Number(edit.amount) <= 0) {
+      return notify('To‘lov summasini kiriting');
+    }
+    try {
+      await apiRequest('/finance/payments/quick-save', {
+        method: 'POST',
+        body: JSON.stringify({
+          student_id: studentId,
+          group_id: selectedGroupId,
+          amount: Number(edit.amount),
+          paid_date: edit.paid_date,
+          auto_notify: autoNotify,
+        }),
+      });
+      notify('To‘lov saqlandi va tasdiqlandi!');
+      await loadMonthlyPayments(selectedGroupId, payMonth);
       await loadLiveData(actualRole);
     } catch (err) {
       notify(err.message);
     }
   }
 
-  async function confirmPayment(paymentId) {
+  // Qarzdorlarga Telegramdan To'lov so'rash
+  async function handleRequestPayments() {
+    if (selectedDebtors.length === 0) return notify('Avval qarzdorlarni belgilang');
     try {
-      await apiRequest(`/finance/payments/${paymentId}/confirm`, { method: 'POST' });
-      notify('To‘lov tasdiqlandi va yangi 13 darslik sikl boshlandi!');
-      await loadLiveData(actualRole);
+      const res = await apiRequest('/finance/payments/request', {
+        method: 'POST',
+        body: JSON.stringify({ student_ids: selectedDebtors, group_id: selectedGroupId }),
+      });
+      notify(`Telegram orqali ${res.sentCount} ta ota-onaga to‘lov eslatmasi yuborildi!`);
+      setSelectedDebtors([]);
     } catch (err) {
       notify(err.message);
     }
@@ -332,7 +419,6 @@ export default function App() {
     );
   }
 
-  // Brauzerda kirilganda parol so'rash (begonalar kira olmaydi!)
   if (!actualRole && !inTelegram) {
     return (
       <div className="app-shell" style={{ maxWidth: 420, paddingTop: 60 }}>
@@ -370,6 +456,7 @@ export default function App() {
   const filteredStudents = students.filter(
     (s) => s.full_name.toLowerCase().includes(search.toLowerCase()) || String(s.student_code).includes(search)
   );
+  const daysArray = Array.from({ length: attGridData.daysInMonth || 31 }, (_, i) => i + 1);
 
   return (
     <div className="app-shell">
@@ -430,7 +517,7 @@ export default function App() {
               <Users size={16} /> CRM & Boshqaruv
             </button>
             <button className={`nav-tab ${tab === 'attendance' ? 'active' : ''}`} onClick={() => setTab('attendance')}>
-              <CalendarCheck size={16} /> Davomat (13 dars)
+              <CalendarCheck size={16} /> Davomat (Hisobot)
             </button>
             <button className={`nav-tab ${tab === 'payments' ? 'active' : ''}`} onClick={() => setTab('payments')}>
               <CreditCard size={16} /> To‘lovlar
@@ -614,7 +701,7 @@ export default function App() {
                     <option value="">Fan tanlang...</option>
                     {subjects.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
                   </select>
-                  <input className="input" type="number" placeholder="13 dars narxi (so‘m)" value={groupForm.monthly_fee} onChange={(e) => setGroupForm({ ...groupForm, monthly_fee: e.target.value })} />
+                  <input className="input" type="number" placeholder="Kurs narxi (so‘m)" value={groupForm.monthly_fee} onChange={(e) => setGroupForm({ ...groupForm, monthly_fee: e.target.value })} />
                   <button className="btn btn-primary" type="submit">Guruh qo‘shish</button>
                 </form>
                 <form onSubmit={handleAddTeacher} className="form-grid" style={{ marginTop: 12 }}>
@@ -637,62 +724,151 @@ export default function App() {
         </>
       )}
 
-      {/* 3. DAVOMAT */}
+      {/* 3. DAVOMAT — TARTEEB USLUBIDAGI 1-31 KUNLIK JADVAL */}
       {tab === 'attendance' && (role === 'admin' || role === 'teacher') && (
         <div className="card">
           <div className="card-header">
-            <div className="card-title">Kunlik keldi-ketdi (13 darslik hisob)</div>
-            <select className="select" style={{ width: 220 }} value={selectedGroupId} onChange={(e) => setSelectedGroupId(e.target.value)}>
-              <option value="">Guruh tanlang...</option>
-              {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-            </select>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <input type="month" className="input" style={{ width: 155 }} value={attMonth} onChange={(e) => setAttMonth(e.target.value)} />
+              <select className="select" style={{ width: 200 }} value={selectedGroupId} onChange={(e) => setSelectedGroupId(e.target.value)}>
+                {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+              </select>
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>
+              <span className="badge badge-green">+ Keldi</span>
+              <span className="badge badge-red">- Kelmadi</span>
+              <span className="badge badge-amber">S Sababli</span>
+              <span className="badge" style={{ background: 'rgba(255,255,255,0.06)' }}>? Belgilanmagan</span>
+            </div>
           </div>
-          {students.map((s) => {
-            const left = 13 - (s.attended_cycle || 0);
-            return (
-              <div className="list-item" key={s.id}>
-                <div>
-                  <div style={{ fontWeight: 600 }}>{s.full_name} <span className="badge badge-gold">ID: {s.student_code}</span></div>
-                  <div style={{ marginTop: 4 }}>
-                    <span className={`badge ${left <= 0 ? 'badge-red' : left <= 3 ? 'badge-amber' : 'badge-green'}`}>
-                      {s.attended_cycle || 0} / 13 dars {left <= 3 && left > 0 ? `(To‘lovga ${left} dars qoldi!)` : left <= 0 ? '(To‘lov vaqti keldi!)' : ''}
-                    </span>
-                  </div>
-                </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button className="btn btn-primary btn-sm" onClick={() => markAttendance(s.id, 'keldi')}>Keldi</button>
-                  <button className="btn btn-danger btn-sm" onClick={() => markAttendance(s.id, 'kelmadi')}>Kelmadi</button>
-                  <button className="btn btn-ghost btn-sm" onClick={() => markAttendance(s.id, 'sababli')}>Sababli</button>
-                </div>
-              </div>
-            );
-          })}
+
+          <div className="grid-table-wrap">
+            <table className="att-table">
+              <thead>
+                <tr>
+                  <th className="att-sticky">№ · O‘quvchi</th>
+                  {daysArray.map((d) => <th key={d}>{d}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {(attGridData.students || []).map((s, idx) => (
+                  <tr key={s.id}>
+                    <td className="att-sticky">
+                      <div style={{ fontWeight: 600 }}>{idx + 1}. {s.full_name}</div>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>ID: {s.student_code} · Sikl: {s.attended_cycle}/13</div>
+                    </td>
+                    {daysArray.map((d) => {
+                      const dateStr = `${attMonth}-${String(d).padStart(2, '0')}`;
+                      const st = attGridData.grid?.[dateStr]?.[s.id];
+                      const cls = st || 'empty';
+                      const symbol = st === 'keldi' ? '+' : st === 'kelmadi' ? '-' : st === 'sababli' ? 'S' : '?';
+                      return (
+                        <td key={d}>
+                          <button className={`att-cell ${cls}`} onClick={() => toggleDayAttendance(s.id, d)} title={`${dateStr} — bosib o‘zgartiring`}>
+                            {symbol}
+                          </button>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
-      {/* 4. TO'LOVLAR */}
+      {/* 4. TO'LOVLAR — TARTEEB USLUBIDAGI JADVAL */}
       {tab === 'payments' && (role === 'admin' || role === 'teacher') && (
         <div className="card">
-          <div className="card-header"><div className="card-title">To‘lovlar nazorati (Admin tasdig‘i)</div></div>
-          {payments.map((p) => (
-            <div className="list-item" key={p.id}>
-              <div>
-                <div style={{ fontWeight: 600 }}>{p.students?.full_name || p.student_name} — {fmt(p.amount)} so‘m</div>
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  {p.groups?.name || p.group_name} · {p.cycle_number || p.cycle}-sikl
-                </div>
-              </div>
-              {p.status === 'confirmed' ? (
-                <span className="badge badge-green">Tasdiqlangan</span>
-              ) : role === 'admin' ? (
-                <button className="btn btn-gold btn-sm" onClick={() => confirmPayment(p.id)}>
-                  <CheckCircle2 size={14} /> Tasdiqlash
-                </button>
-              ) : (
-                <span className="badge badge-amber">Kutilmoqda</span>
-              )}
+          <div className="card-header">
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <input type="month" className="input" style={{ width: 155 }} value={payMonth} onChange={(e) => setPayMonth(e.target.value)} />
+              <select className="select" style={{ width: 190 }} value={selectedGroupId} onChange={(e) => setSelectedGroupId(e.target.value)}>
+                {groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
+              </select>
             </div>
-          ))}
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span className="badge badge-green" style={{ fontSize: 13, padding: '6px 12px' }}>
+                JAMI: {fmt(payData.total)} so‘m
+              </span>
+              <label style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                <input type="checkbox" checked={autoNotify} onChange={(e) => setAutoNotify(e.target.checked)} />
+                Avto-eslatma
+              </label>
+              <button className="btn btn-primary btn-sm" onClick={handleRequestPayments} disabled={selectedDebtors.length === 0}>
+                <Send size={13} /> To‘lov so‘rash ({selectedDebtors.length})
+              </button>
+            </div>
+          </div>
+
+          <div className="grid-table-wrap">
+            <table className="pay-table">
+              <thead>
+                <tr>
+                  <th>№</th>
+                  <th></th>
+                  <th>O‘quvchi</th>
+                  <th>Aloqa</th>
+                  <th>Summa (so‘m)</th>
+                  <th>To‘langan sana</th>
+                  <th>Amal</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(payData.rows || []).map((r, idx) => {
+                  const isUnpaid = Number(r.amount) <= 0;
+                  const edit = payEdits[r.student_id] || { amount: '', paid_date: '' };
+                  const isChecked = selectedDebtors.includes(r.student_id);
+                  return (
+                    <tr key={r.student_id} className={isUnpaid ? 'pay-row-unpaid' : ''}>
+                      <td>{idx + 1}</td>
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={(e) => {
+                            if (e.target.checked) setSelectedDebtors((p) => [...p, r.student_id]);
+                            else setSelectedDebtors((p) => p.filter((x) => x !== r.student_id));
+                          }}
+                        />
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{r.full_name}</div>
+                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>ID: {r.student_code}</div>
+                      </td>
+                      <td>{r.contact}</td>
+                      <td>
+                        <input
+                          type="number"
+                          className="input"
+                          style={{ width: 120, padding: '6px 8px' }}
+                          value={edit.amount}
+                          onChange={(e) => setPayEdits((p) => ({ ...p, [r.student_id]: { ...edit, amount: e.target.value } }))}
+                        />
+                      </td>
+                      <td>
+                        <input
+                          type="date"
+                          className="input"
+                          style={{ width: 135, padding: '6px 8px' }}
+                          value={edit.paid_date}
+                          onChange={(e) => setPayEdits((p) => ({ ...p, [r.student_id]: { ...edit, paid_date: e.target.value } }))}
+                        />
+                      </td>
+                      <td>
+                        {role === 'admin' && (
+                          <button className="btn btn-gold btn-sm" onClick={() => handleQuickSavePayment(r.student_id)}>
+                            <Save size={13} /> Saqlash
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
@@ -703,9 +879,7 @@ export default function App() {
             <div className="card">
               <div className="card-header"><div className="card-title">Keldi-ketdi tarixi</div></div>
               {myAttendance.length === 0 ? (
-                <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-                  Davomat ma’lumotlari dars belgilangandan so‘ng bu yerda ko‘rinadi.
-                </div>
+                <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>Davomat ma’lumotlari dars belgilangandan so‘ng ko‘rinadi.</div>
               ) : (
                 myAttendance.map((a) => (
                   <div className="list-item" key={a.id}>

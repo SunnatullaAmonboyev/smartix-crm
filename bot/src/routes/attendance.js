@@ -6,26 +6,85 @@ const { logAudit } = require('../utils/audit');
 const router = express.Router();
 router.use(authMiddleware);
 
-// Guruhda dars va davomat belgilash (O'qituvchi / Admin)
+const UZ_MONTHS = [
+  'Yanvar', 'Fevral', 'Mart', 'Aprel', 'May', 'Iyun',
+  'Iyul', 'Avgust', 'Sentabr', 'Oktabr', 'Noyabr', 'Dekabr',
+];
+
+// Oylik 1-31 kunlik davomat jadvali (Tarteeb uslubida)
+router.get('/month', requireRole('admin', 'teacher'), async (req, res) => {
+  try {
+    const { group_id, month } = req.query;
+    if (!group_id) return res.status(400).json({ error: 'Guruh tanlanmagan' });
+
+    const monthStr = month || new Date().toISOString().slice(0, 7);
+    const [year, mon] = monthStr.split('-').map(Number);
+    const lastDay = new Date(year, mon, 0).getDate();
+    const startDate = `${monthStr}-01`;
+    const endDate = `${monthStr}-${String(lastDay).padStart(2, '0')}`;
+
+    const { data: enrolls, error: enrErr } = await supabase
+      .from('enrollments')
+      .select('student_id, lessons_attended_in_cycle, current_cycle, students(id, full_name, student_code)')
+      .eq('group_id', group_id)
+      .eq('status', 'active');
+
+    if (enrErr) throw enrErr;
+
+    const { data: lessons, error: lesErr } = await supabase
+      .from('lessons')
+      .select('id, lesson_date, attendance(student_id, status)')
+      .eq('group_id', group_id)
+      .gte('lesson_date', startDate)
+      .lte('lesson_date', endDate);
+
+    if (lesErr) throw lesErr;
+
+    const grid = {};
+    for (const l of lessons || []) {
+      grid[l.lesson_date] = {};
+      for (const a of l.attendance || []) {
+        grid[l.lesson_date][a.student_id] = a.status;
+      }
+    }
+
+    const students = (enrolls || [])
+      .map((e) => ({
+        id: e.students?.id || e.student_id,
+        full_name: e.students?.full_name || 'Noma’lum',
+        student_code: e.students?.student_code || '----',
+        attended_cycle: e.lessons_attended_in_cycle || 0,
+        current_cycle: e.current_cycle || 1,
+      }))
+      .sort((a, b) => a.full_name.localeCompare(b.full_name));
+
+    res.json({ month: monthStr, daysInMonth: lastDay, students, grid });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Guruhda dars va davomat belgilash (Keldi / Kelmadi / Sababli + To'lov holati/motivatsiya)
 router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
   try {
-    const { group_id, lesson_date, topic = '', records = [] } = req.body || {};
+    const { group_id, lesson_date, topic = '', records = [], send_notify = true } = req.body || {};
     if (!group_id || !Array.isArray(records) || records.length === 0) {
       return res.status(400).json({ error: 'Guruh va davomat ro‘yxati majburiy' });
     }
 
     const dateStr = lesson_date || new Date().toISOString().slice(0, 10);
+    const monthPrefix = dateStr.slice(0, 7);
+    const monthIdx = Number(dateStr.slice(5, 7)) - 1;
+    const monthName = UZ_MONTHS[monthIdx] || 'Joriy';
 
-    // Guruh ma'lumotini olish (lessons_per_cycle uchun)
     const { data: group } = await supabase
       .from('groups')
-      .select('id, name, lessons_per_cycle')
+      .select('id, name, monthly_fee, lessons_per_cycle')
       .eq('id', group_id)
       .single();
 
     if (!group) return res.status(404).json({ error: 'Guruh topilmadi' });
 
-    // Darsni yaratish yoki mavjudini olish
     const { data: lesson, error: lessonErr } = await supabase
       .from('lessons')
       .upsert(
@@ -51,7 +110,6 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
       const { student_id, status, note = null } = rec;
       if (!student_id || !['keldi', 'kelmadi', 'sababli'].includes(status)) continue;
 
-      // Oldingi holatni tekshirish (qayta bosilganda 2 marta sanab yubormaslik uchun)
       const { data: prevAtt } = await supabase
         .from('attendance')
         .select('status')
@@ -79,7 +137,6 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
       if (attErr) throw attErr;
       results.push(savedAtt);
 
-      // 13 darslik hisoblagichni yangilash
       let delta = 0;
       if (prevAtt?.status !== 'keldi' && status === 'keldi') delta = 1;
       if (prevAtt?.status === 'keldi' && status !== 'keldi') delta = -1;
@@ -100,13 +157,23 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
           .eq('id', enrollment.id);
       }
 
-      // Ota-onalarga Telegram xabarnoma yuborish
-      if (bot) {
-        const { data: student } = await supabase
-          .from('students')
-          .select('full_name, student_contacts(telegram_chat_id)')
-          .eq('id', student_id)
-          .single();
+      if (bot && send_notify) {
+        const [{ data: student }, { data: paidThisMonth }] = await Promise.all([
+          supabase
+            .from('students')
+            .select('full_name, student_contacts(telegram_chat_id)')
+            .eq('id', student_id)
+            .single(),
+          supabase
+            .from('payments')
+            .select('id')
+            .eq('student_id', student_id)
+            .eq('group_id', group_id)
+            .eq('status', 'confirmed')
+            .gte('paid_at', `${monthPrefix}-01T00:00:00.000Z`)
+            .limit(1)
+            .maybeSingle(),
+        ]);
 
         const chatIds = (student?.student_contacts || [])
           .map((c) => c.telegram_chat_id)
@@ -121,11 +188,11 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
             `📌 Holat: ${statusLabel}\n` +
             `📊 Sikl: ${newCount} / ${group.lessons_per_cycle} dars`;
 
-          const remaining = group.lessons_per_cycle - newCount;
-          if (remaining === 3) {
-            msg += `\n\n⏳ Eslatma: To‘lov davri tugashiga 3 ta dars qoldi!`;
-          } else if (remaining <= 0) {
-            msg += `\n\n💳 To‘lov davri (${group.lessons_per_cycle} ta dars) tugadi. To‘lov qilishingizni so‘raymiz.`;
+          if (paidThisMonth) {
+            msg += `\n\n🌟 ${monthName} oyi to‘lovini vaqtida amalga oshirganingiz uchun rahmat! Farzandingizning bilimi doimo yuksalaversin!`;
+          } else {
+            const feeText = Number(group.monthly_fee || 0).toLocaleString();
+            msg += `\n\n💳 Eslatma: ${monthName} oyi uchun to‘lov hali amalga oshirilmagan (${feeText} so‘m).`;
           }
 
           for (const chatId of chatIds) {
@@ -150,7 +217,7 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
   }
 });
 
-// Guruh davomati tarixi va foizi
+// Guruh davomati tarixi
 router.get('/group/:groupId', requireRole('admin', 'teacher'), async (req, res) => {
   const { data: lessons, error } = await supabase
     .from('lessons')
