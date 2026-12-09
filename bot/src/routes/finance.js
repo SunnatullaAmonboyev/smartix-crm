@@ -87,6 +87,7 @@ router.get('/monthly-payments', requireRole('admin', 'teacher'), async (req, res
 });
 
 // Jadvaldan to'lovni tezkor kiritish (qayta saqlashda sikl 2 marta oshmaydi!)
+// Jadvaldan to'lovni atomik saqlash (PostgreSQL Transaction orqali)
 router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
   try {
     const { student_id, group_id, amount, paid_date, auto_notify = true } = req.body || {};
@@ -95,111 +96,28 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
     }
 
     const cleanDate = paid_date || new Date().toISOString().slice(0, 10);
-    const monthStr = cleanDate.slice(0, 7);
-    const [year, mon] = monthStr.split('-').map(Number);
-    const lastDay = new Date(year, mon, 0).getDate();
-    const startTs = `${monthStr}-01T00:00:00.000Z`;
-    const endTs = `${monthStr}-${String(lastDay).padStart(2, '0')}T23:59:59.999Z`;
 
-    // Shu oy uchun tasdiqlangan to'lov bor-yo'qligini tekshirish
-    const { data: existingMonthPay } = await supabase
-      .from('payments')
-      .select('id, cycle_number')
-      .eq('student_id', student_id)
-      .eq('group_id', group_id)
-      .eq('status', 'confirmed')
-      .gte('paid_at', startTs)
-      .lte('paid_at', endTs)
-      .maybeSingle();
+    const { data: rpcRes, error: rpcErr } = await supabase.rpc('confirm_quick_payment', {
+      p_student_id: student_id,
+      p_group_id: group_id,
+      p_amount: Number(amount),
+      p_paid_date: cleanDate,
+      p_admin_id: req.user.id,
+    });
 
-    const paidAt = `${cleanDate}T12:00:00.000Z`;
-
-    if (existingMonthPay) {
-      // Mavjud to'lovni tahrirlash: siklni qayta oshirmaymiz!
-      const { data: updated, error: updErr } = await supabase
-        .from('payments')
-        .update({ amount: Number(amount), paid_at: paidAt })
-        .eq('id', existingMonthPay.id)
-        .select()
-        .single();
-
-      if (updErr) throw updErr;
-
-      await logAudit({
-        userId: req.user.id,
-        action: 'PAYMENT_UPDATED',
-        entity: 'payments',
-        entityId: updated.id,
-        details: { student_id, amount: Number(amount), paid_date: cleanDate },
-      });
-
-      return res.json({ payment: updated, updated: true });
-    }
-
-    // Yangi to'lov: siklni olamiz va +1 qilamiz
-    const { data: enrollment } = await supabase
-      .from('enrollments')
-      .select('current_cycle')
-      .eq('student_id', student_id)
-      .eq('group_id', group_id)
-      .maybeSingle();
-
-    const cycleNumber = enrollment ? enrollment.current_cycle : 1;
-
-    const { data: payment, error } = await supabase
-      .from('payments')
-      .upsert(
-        [
-          {
-            student_id,
-            group_id,
-            cycle_number: cycleNumber,
-            amount: Number(amount),
-            payment_method: 'cash',
-            status: 'confirmed',
-            paid_at: paidAt,
-            confirmed_by: req.user.id,
-            confirmed_at: new Date().toISOString(),
-          },
-        ],
-        { onConflict: 'student_id,group_id,cycle_number' }
-      )
-      .select('*, students(full_name, student_contacts(telegram_chat_id)), groups(name)')
-      .single();
-
-    if (error) throw error;
-
-    await supabase
-      .from('enrollments')
-      .update({
-        current_cycle: cycleNumber + 1,
-        lessons_attended_in_cycle: 0,
-      })
-      .eq('student_id', student_id)
-      .eq('group_id', group_id);
-
-    await supabase.from('transactions').insert([
-      {
-        type: 'income',
-        scope: 'center',
-        category: 'O‘quvchi to‘lovi',
-        amount: Number(amount),
-        payment_method: 'cash',
-        description: `${payment.students?.full_name || ''} — ${payment.groups?.name || ''}`,
-        transaction_date: cleanDate,
-        created_by: req.user.id,
-      },
-    ]);
+    if (rpcErr) throw rpcErr;
 
     const bot = req.app.get('bot');
-    if (bot && auto_notify && payment.students?.student_contacts) {
-      const chatIds = payment.students.student_contacts
-        .map((c) => c.telegram_chat_id)
-        .filter(Boolean);
+    if (bot && auto_notify && !rpcRes?.updated) {
+      const [{ data: stu }, { data: grp }] = await Promise.all([
+        supabase.from('students').select('full_name, student_contacts(telegram_chat_id)').eq('id', student_id).single(),
+        supabase.from('groups').select('name').eq('id', group_id).single(),
+      ]);
+      const chatIds = (stu?.student_contacts || []).map((c) => c.telegram_chat_id).filter(Boolean);
       const msg =
         `✅ To‘lov qabul qilindi!\n` +
-        `🎓 O‘quvchi: ${payment.students.full_name}\n` +
-        `📚 Guruh: ${payment.groups?.name || ''}\n` +
+        `🎓 O‘quvchi: ${stu?.full_name || ''}\n` +
+        `📚 Guruh: ${grp?.name || ''}\n` +
         `💵 Summa: ${Number(amount).toLocaleString()} so‘m\n` +
         `📅 Sana: ${cleanDate}`;
       for (const chatId of chatIds) {
@@ -209,13 +127,13 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
 
     await logAudit({
       userId: req.user.id,
-      action: 'PAYMENT_QUICK_SAVED',
+      action: rpcRes?.updated ? 'PAYMENT_UPDATED' : 'PAYMENT_QUICK_SAVED',
       entity: 'payments',
-      entityId: payment.id,
+      entityId: rpcRes?.payment_id,
       details: { student_id, amount: Number(amount), paid_date: cleanDate },
     });
 
-    res.json({ payment });
+    res.json({ ok: true, ...rpcRes });
   } catch (err) {
     console.error('Quick-save xatosi:', err.message);
     res.status(500).json({ error: 'To‘lovni saqlashda xatolik yuz berdi' });
