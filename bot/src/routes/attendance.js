@@ -11,13 +11,34 @@ const UZ_MONTHS = [
   'Iyul', 'Avgust', 'Sentabr', 'Oktabr', 'Noyabr', 'Dekabr',
 ];
 
+function getTashkentNow() {
+  const now = new Date();
+  return new Date(now.getTime() + (now.getTimezoneOffset() + 300) * 60000);
+}
+
+async function ensureTeacherOwnsGroup(req, groupId) {
+  if (req.user.role !== 'teacher') return true;
+  const { data: grp } = await supabase
+    .from('groups')
+    .select('teacher_id')
+    .eq('id', groupId)
+    .maybeSingle();
+  return grp && grp.teacher_id === req.user.id;
+}
+
 // Oylik 1-31 kunlik davomat jadvali (Tarteeb uslubida)
 router.get('/month', requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const { group_id, month } = req.query;
     if (!group_id) return res.status(400).json({ error: 'Guruh tanlanmagan' });
 
-    const monthStr = month || new Date().toISOString().slice(0, 7);
+    if (!(await ensureTeacherOwnsGroup(req, group_id))) {
+      return res.status(403).json({ error: 'Siz faqat o‘z guruhlaringiz davomatini ko‘rishingiz mumkin' });
+    }
+
+    const tNow = getTashkentNow();
+    const defaultMonth = `${tNow.getFullYear()}-${String(tNow.getMonth() + 1).padStart(2, '0')}`;
+    const monthStr = month || defaultMonth;
     const [year, mon] = monthStr.split('-').map(Number);
     const lastDay = new Date(year, mon, 0).getDate();
     const startDate = `${monthStr}-01`;
@@ -72,7 +93,13 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
       return res.status(400).json({ error: 'Guruh va davomat ro‘yxati majburiy' });
     }
 
-    const dateStr = lesson_date || new Date().toISOString().slice(0, 10);
+    if (!(await ensureTeacherOwnsGroup(req, group_id))) {
+      return res.status(403).json({ error: 'Siz faqat o‘z guruhlaringizga davomat belgilashingiz mumkin' });
+    }
+
+    const tNow = getTashkentNow();
+    const defaultDate = `${tNow.getFullYear()}-${String(tNow.getMonth() + 1).padStart(2, '0')}-${String(tNow.getDate()).padStart(2, '0')}`;
+    const dateStr = lesson_date || defaultDate;
     const monthPrefix = dateStr.slice(0, 7);
     const monthIdx = Number(dateStr.slice(5, 7)) - 1;
     const monthName = UZ_MONTHS[monthIdx] || 'Joriy';
@@ -219,6 +246,10 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
 
 // Guruh davomati tarixi
 router.get('/group/:groupId', requireRole('admin', 'teacher'), async (req, res) => {
+  if (!(await ensureTeacherOwnsGroup(req, req.params.groupId))) {
+    return res.status(403).json({ error: 'Siz faqat o‘z guruhlaringiz davomatini ko‘rishingiz mumkin' });
+  }
+
   const { data: lessons, error } = await supabase
     .from('lessons')
     .select('*, attendance(*, students(full_name, student_code))')

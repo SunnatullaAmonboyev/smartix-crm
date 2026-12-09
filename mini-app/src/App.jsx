@@ -22,6 +22,22 @@ function fmt(n) {
   return Number(n || 0).toLocaleString('uz-UZ');
 }
 
+function getTashkentShifted(offsetMs = 0) {
+  return new Date(Date.now() + 5 * 3600 * 1000 + offsetMs);
+}
+
+function getTashkentMonth() {
+  return getTashkentShifted().toISOString().slice(0, 7);
+}
+
+function getTashkentDay() {
+  return getTashkentShifted().toISOString().slice(0, 10);
+}
+
+function getTashkentDateTimeLocal(offsetMs = 0) {
+  return getTashkentShifted(offsetMs).toISOString().slice(0, 16);
+}
+
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [inTelegram, setInTelegram] = useState(false);
@@ -43,7 +59,7 @@ export default function App() {
   const [lms, setLms] = useState([]);
 
   // Oylik davomat (Tarteeb jadvali)
-  const currentMonth = new Date().toISOString().slice(0, 7);
+  const currentMonth = getTashkentMonth();
   const [attMonth, setAttMonth] = useState(currentMonth);
   const [attGridData, setAttGridData] = useState({ daysInMonth: 31, students: [], grid: {} });
 
@@ -59,11 +75,12 @@ export default function App() {
   const [testForm, setTestForm] = useState({
     title: '',
     answer_key: '',
-    starts_at: new Date().toISOString().slice(0, 16),
-    ends_at: new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 16),
+    starts_at: getTashkentDateTimeLocal(),
+    ends_at: getTashkentDateTimeLocal(2 * 3600 * 1000),
   });
   const [activeReport, setActiveReport] = useState(null);
   const [leaderboard, setLeaderboard] = useState([]);
+  const [publishingId, setPublishingId] = useState(null);
 
   const [search, setSearch] = useState('');
   const [editingStudentId, setEditingStudentId] = useState(null);
@@ -120,12 +137,12 @@ export default function App() {
 
   async function loadTestsAndBoard() {
     try {
-      const [tRes, lRes] = await Promise.all([
+      const [tRes, lRes] = await Promise.allSettled([
         apiRequest('/tests'),
         apiRequest('/tests/monthly/leaderboard'),
       ]);
-      if (tRes.tests) setTests(tRes.tests);
-      if (lRes.leaderboard) setLeaderboard(lRes.leaderboard);
+      if (tRes.status === 'fulfilled' && tRes.value?.tests) setTests(tRes.value.tests);
+      if (lRes.status === 'fulfilled' && lRes.value?.leaderboard) setLeaderboard(lRes.value.leaderboard);
     } catch {}
   }
 
@@ -146,7 +163,7 @@ export default function App() {
       for (const r of res.rows || []) {
         initialEdits[r.student_id] = {
           amount: r.amount > 0 ? String(r.amount) : defaultFee,
-          paid_date: r.paid_date || new Date().toISOString().slice(0, 10),
+          paid_date: r.paid_date || getTashkentDay(),
         };
       }
       setPayEdits(initialEdits);
@@ -334,18 +351,18 @@ export default function App() {
 
   async function toggleDayAttendance(studentId, day) {
     const dateStr = `${attMonth}-${String(day).padStart(2, '0')}`;
-    const current = attGridData.grid?.[dateStr]?.[studentId];
-    const nextStatus = !current ? 'keldi' : current === 'keldi' ? 'kelmadi' : current === 'kelmadi' ? 'sababli' : 'keldi';
+    const prevStatus = attGridData.grid?.[dateStr]?.[studentId];
+    const nextStatus = !prevStatus ? 'keldi' : prevStatus === 'keldi' ? 'kelmadi' : prevStatus === 'kelmadi' ? 'sababli' : 'keldi';
+
+    setAttGridData((prev) => ({
+      ...prev,
+      grid: {
+        ...prev.grid,
+        [dateStr]: { ...(prev.grid[dateStr] || {}), [studentId]: nextStatus },
+      },
+    }));
 
     try {
-      setAttGridData((prev) => ({
-        ...prev,
-        grid: {
-          ...prev.grid,
-          [dateStr]: { ...(prev.grid[dateStr] || {}), [studentId]: nextStatus },
-        },
-      }));
-
       await apiRequest('/attendance/mark', {
         method: 'POST',
         body: JSON.stringify({
@@ -357,6 +374,13 @@ export default function App() {
       });
       notify(`${dateStr}: ${nextStatus.toUpperCase()} saqlandi va Telegramga yuborildi`);
     } catch (err) {
+      setAttGridData((prev) => ({
+        ...prev,
+        grid: {
+          ...prev.grid,
+          [dateStr]: { ...(prev.grid[dateStr] || {}), [studentId]: prevStatus },
+        },
+      }));
       notify(err.message);
     }
   }
@@ -407,8 +431,8 @@ export default function App() {
       setTestForm({
         title: '',
         answer_key: '',
-        starts_at: new Date().toISOString().slice(0, 16),
-        ends_at: new Date(Date.now() + 2 * 3600 * 1000).toISOString().slice(0, 16),
+        starts_at: getTashkentDateTimeLocal(),
+        ends_at: getTashkentDateTimeLocal(2 * 3600 * 1000),
       });
       notify('Onlayn test yaratildi va bot/kanalga e’lon qilindi!');
       await loadTestsAndBoard();
@@ -419,10 +443,28 @@ export default function App() {
 
   async function handleViewReport(testId) {
     try {
-      const res = await apiRequest(`/tests/${testId}/report`);
-      setActiveReport({ testId, ...res });
+      const res = await apiRequest(`/tests/${testId}/submissions`);
+      const subs = res.submissions || [];
+      setActiveReport({ testId, totalParticipants: subs.length, submissions: subs });
     } catch (err) {
       notify(err.message);
+    }
+  }
+
+  async function handlePublishTest(testId) {
+    setPublishingId(testId);
+    try {
+      const res = await apiRequest(`/tests/${testId}/publish`, { method: 'POST' });
+      if (res.alreadyPublished) {
+        notify('Bu test natijalari allaqachon kanalga yuborilgan.');
+      } else {
+        notify(`PDF hisobot va Top-10 kanalga yuborildi (${res.totalSubmissions} ta qatnashchi)!`);
+      }
+      await loadTestsAndBoard();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setPublishingId(null);
     }
   }
 
@@ -951,19 +993,37 @@ export default function App() {
 
           <div className="card">
             <div className="card-header"><div className="card-title">Testlar va hisobotlar</div></div>
-            {tests.map((t) => (
-              <div className="list-item" key={t.id}>
-                <div>
-                  <div style={{ fontWeight: 600 }}>
-                    {t.title} <span className={`badge ${t.status === 'active' ? 'badge-green' : 'badge-blue'}`}>{t.status === 'active' ? 'Faol' : 'Tugagan'}</span>
+            {tests.map((t) => {
+              const subCount = t.submission_count ?? t.test_submissions?.[0]?.count ?? 0;
+              return (
+                <div className="list-item" key={t.id}>
+                  <div>
+                    <div style={{ fontWeight: 600 }}>
+                      {t.title}{' '}
+                      {t.test_code && <span className="badge badge-gold">Kod: #{t.test_code}</span>}{' '}
+                      <span className={`badge ${t.results_published ? 'badge-blue' : 'badge-green'}`}>
+                        {t.results_published ? 'E’lon qilingan' : 'Faol'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                      {t.question_count} ta savol · Qatnashdi: {subCount} ta
+                    </div>
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {t.question_count} ta savol · Qatnashdi: {t.test_submissions?.[0]?.count || 0} ta
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <button className="btn btn-ghost btn-sm" onClick={() => handleViewReport(t.id)}>Hisobot</button>
+                    {role === 'admin' && !t.results_published && (
+                      <button
+                        className="btn btn-gold btn-sm"
+                        onClick={() => handlePublishTest(t.id)}
+                        disabled={publishingId === t.id}
+                      >
+                        <Send size={13} /> {publishingId === t.id ? 'Yuborilmoqda...' : 'PDF & Top-10 Kanalga'}
+                      </button>
+                    )}
                   </div>
                 </div>
-                <button className="btn btn-ghost btn-sm" onClick={() => handleViewReport(t.id)}>Hisobot</button>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           {activeReport && (
@@ -974,7 +1034,7 @@ export default function App() {
               {activeReport.submissions.map((sub, i) => (
                 <div className="list-item" key={sub.id}>
                   <span>{i + 1}. {sub.student_name}</span>
-                  <span className="badge badge-gold">{sub.score} ball ({sub.correct_count} to‘g‘ri · {sub.duration_seconds}s)</span>
+                  <span className="badge badge-gold">{sub.correct_count} ball ({sub.duration_seconds || 0}s)</span>
                 </div>
               ))}
             </div>
