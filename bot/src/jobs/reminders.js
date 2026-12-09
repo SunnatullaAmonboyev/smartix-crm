@@ -1,8 +1,17 @@
 const cron = require('node-cron');
 const supabase = require('../config/supabase');
+const { publishTestResults } = require('../routes/tests');
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+function getChannelTarget() {
+  if (process.env.CHANNEL_ID) return process.env.CHANNEL_ID;
+  if (process.env.CHANNEL_USERNAME) {
+    return `@${process.env.CHANNEL_USERNAME.replace(/^@/, '')}`;
+  }
+  return null;
 }
 
 function startReminderJob(bot) {
@@ -59,68 +68,34 @@ function startReminderJob(bot) {
     { timezone: 'Asia/Tashkent' }
   );
 
-  // 2. Har daqiqada tugagan onlayn testlarni tekshirib Top-10 e'lon qilish
+  // 2. Har daqiqada tugagan onlayn testlarni tekshirib PDF + Top-10 e'lon qilish
   cron.schedule('* * * * *', async () => {
     try {
       const nowIso = new Date().toISOString();
       const { data: expiredTests } = await supabase
         .from('online_tests')
-        .select('*')
-        .eq('status', 'active')
+        .select('id')
         .eq('results_published', false)
+        .not('ends_at', 'is', null)
         .lte('ends_at', nowIso);
 
       if (!expiredTests || expiredTests.length === 0) return;
 
       for (const test of expiredTests) {
-        // Takroriy yuborilmasligi uchun darhol belgilash
-        await supabase
+        const { data: claimed } = await supabase
           .from('online_tests')
-          .update({ status: 'finished', results_published: true })
-          .eq('id', test.id);
+          .update({ status: 'finished' })
+          .eq('id', test.id)
+          .eq('results_published', false)
+          .select('id')
+          .maybeSingle();
 
-        const { data: subs } = await supabase
-          .from('test_submissions')
-          .select('*')
-          .eq('test_id', test.id)
-          .order('score', { ascending: false })
-          .order('duration_seconds', { ascending: true });
+        if (!claimed) continue;
 
-        const list = subs || [];
-        const top10 = list.slice(0, 10);
-        const topLines =
-          top10.length > 0
-            ? top10
-                .map(
-                  (s, i) =>
-                    `${i + 1}. ${s.student_name} — ${s.score} ball (${s.correct_count}/${test.question_count}, ${s.duration_seconds}s)`
-                )
-                .join('\n')
-            : 'Hali hech kim qatnashmadi.';
-
-        const channelName = process.env.CHANNEL_USERNAME
-          ? `@${process.env.CHANNEL_USERNAME.replace(/^@/, '')}`
-          : '@SMARTIX_CENTER';
-
-        const reportMsg =
-          `🏁 TEST YAKUNLANDI: ${test.title}\n` +
-          `👥 Jami qatnashchilar: ${list.length} ta\n\n` +
-          `🏆 TOP-10 NATIJALAR:\n${topLines}\n\n` +
-          `📢 Keyingi testlar va sovrinlar: ${channelName}`;
-
-        if (process.env.CHANNEL_ID) {
-          bot.telegram.sendMessage(process.env.CHANNEL_ID, reportMsg).catch(() => {});
-        }
-
-        const adminId = String(process.env.ADMIN_TELEGRAM_ID || '').split(',')[0].trim();
-        if (adminId) {
-          bot.telegram.sendMessage(adminId, reportMsg).catch(() => {});
-        }
-
-        const { data: users } = await supabase.from('bot_users').select('telegram_id');
-        for (const u of users || []) {
-          bot.telegram.sendMessage(u.telegram_id, reportMsg).catch(() => {});
-          await sleep(40);
+        try {
+          await publishTestResults(test.id);
+        } catch (pubErr) {
+          console.error('PDF natija yuborishda xato:', pubErr.message);
         }
       }
     } catch (err) {
@@ -136,17 +111,18 @@ function startReminderJob(bot) {
         const now = new Date();
         const tomorrow = new Date(now);
         tomorrow.setDate(now.getDate() + 1);
-        if (tomorrow.getDate() !== 1) return; // Faqat oyning eng oxirgi kuni
+        if (tomorrow.getDate() !== 1) return;
 
         const startOfMonth = `${now.toISOString().slice(0, 7)}-01T00:00:00.000Z`;
         const [{ data: users }, { data: subs }] = await Promise.all([
           supabase.from('bot_users').select('telegram_id, full_name, referral_count, bonus_points'),
-          supabase.from('test_submissions').select('telegram_id, score').gte('submitted_at', startOfMonth),
+          supabase.from('test_submissions').select('telegram_id, score, correct_count').gte('submitted_at', startOfMonth),
         ]);
 
         const scoreMap = {};
         for (const s of subs || []) {
-          scoreMap[s.telegram_id] = (scoreMap[s.telegram_id] || 0) + Number(s.score || 0);
+          const pts = Number(s.score ?? s.correct_count ?? 0);
+          scoreMap[s.telegram_id] = (scoreMap[s.telegram_id] || 0) + pts;
         }
 
         const board = (users || [])
@@ -166,8 +142,9 @@ function startReminderJob(bot) {
           `📊 Umumiy oylik reyting (Test + Referal ballari):\n${lines}\n\n` +
           `📢 @SMARTIX_CENTER`;
 
-        if (process.env.CHANNEL_ID) {
-          bot.telegram.sendMessage(process.env.CHANNEL_ID, msg).catch(() => {});
+        const channelTarget = getChannelTarget();
+        if (channelTarget) {
+          bot.telegram.sendMessage(channelTarget, msg).catch(() => {});
         }
         for (const u of users || []) {
           bot.telegram.sendMessage(u.telegram_id, msg).catch(() => {});
