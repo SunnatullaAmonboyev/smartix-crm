@@ -100,6 +100,35 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
     const tNow = getTashkentNow();
     const defaultDate = `${tNow.getFullYear()}-${String(tNow.getMonth() + 1).padStart(2, '0')}-${String(tNow.getDate()).padStart(2, '0')}`;
     const dateStr = lesson_date || defaultDate;
+    const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+      ? new Date(`${dateStr}T00:00:00Z`)
+      : null;
+    if (!parsedDate || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== dateStr) {
+      return res.status(400).json({ error: 'Dars sanasi noto‘g‘ri' });
+    }
+    if (dateStr > defaultDate) {
+      return res.status(400).json({ error: 'Kelajakdagi sana uchun davomat belgilab bo‘lmaydi' });
+    }
+
+    const cleanRecords = [...new Map(records.map((record) => [record?.student_id, record])).values()];
+    if (cleanRecords.some((record) =>
+      !record?.student_id || !['keldi', 'kelmadi', 'sababli'].includes(record.status)
+    )) {
+      return res.status(400).json({ error: 'Davomat ro‘yxatida noto‘g‘ri o‘quvchi yoki holat bor' });
+    }
+
+    const studentIds = cleanRecords.map((record) => record.student_id);
+    const { data: enrollments, error: enrollmentError } = await supabase
+      .from('enrollments')
+      .select('student_id')
+      .eq('group_id', group_id)
+      .eq('status', 'active')
+      .in('student_id', studentIds);
+    if (enrollmentError) throw enrollmentError;
+    if ((enrollments || []).length !== studentIds.length) {
+      return res.status(400).json({ error: 'Davomatga kiritilgan o‘quvchi ushbu guruhning faol a’zosi emas' });
+    }
+
     const monthPrefix = dateStr.slice(0, 7);
     const monthIdx = Number(dateStr.slice(5, 7)) - 1;
     const monthName = UZ_MONTHS[monthIdx] || 'Joriy';
@@ -132,10 +161,12 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
 
     const bot = req.app.get('bot');
     const results = [];
+    let notificationsSent = 0;
+    let notificationsFailed = 0;
+    let notificationsAttempted = 0;
 
-    for (const rec of records) {
+    for (const rec of cleanRecords) {
       const { student_id, status, note = null } = rec;
-      if (!student_id || !['keldi', 'kelmadi', 'sababli'].includes(status)) continue;
 
       const { data: prevAtt } = await supabase
         .from('attendance')
@@ -223,7 +254,14 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
           }
 
           for (const chatId of chatIds) {
-            bot.telegram.sendMessage(chatId, msg).catch(() => {});
+            notificationsAttempted += 1;
+            try {
+              await bot.telegram.sendMessage(chatId, msg);
+              notificationsSent += 1;
+            } catch (notifyError) {
+              notificationsFailed += 1;
+              console.error(`Davomat Telegram xabari yuborilmadi (${chatId}):`, notifyError.message);
+            }
           }
         }
       }
@@ -237,7 +275,15 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
       details: { group_id, date: dateStr, count: results.length },
     });
 
-    res.json({ lesson, attendance: results });
+    res.json({
+      lesson,
+      attendance: results,
+      notifications: {
+        attempted: notificationsAttempted,
+        sent: notificationsSent,
+        failed: notificationsFailed,
+      },
+    });
   } catch (err) {
     console.error('Davomat xatosi:', err.message);
     res.status(500).json({ error: err.message });

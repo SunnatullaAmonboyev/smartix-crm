@@ -11,12 +11,12 @@ import {
   Trash2,
   Search,
   ShieldCheck,
-  Lock,
   LogOut,
   Send,
   Save,
 } from 'lucide-react';
 import { apiRequest, loginWithTelegram, loginWithPassword, restoreSession, logout } from './api';
+import PortalApp, { PortalLogin } from './PortalApp';
 
 function fmt(n) {
   return Number(n || 0).toLocaleString('uz-UZ');
@@ -40,10 +40,11 @@ function getTashkentDateTimeLocal(offsetMs = 0) {
 
 export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
-  const [inTelegram, setInTelegram] = useState(false);
+  const [inTelegram] = useState(() => Boolean(window.Telegram?.WebApp?.initData));
   const [actualRole, setActualRole] = useState(null);
   const [role, setRole] = useState('parent');
   const [tab, setTab] = useState('dashboard');
+  const [useNewPortal, setUseNewPortal] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
 
   const [passwordInput, setPasswordInput] = useState('');
@@ -98,7 +99,6 @@ export default function App() {
   useEffect(() => {
     const tg = window.Telegram?.WebApp;
     const hasTg = Boolean(tg && tg.initData);
-    setInTelegram(hasTg);
     if (tg) {
       tg.ready();
       tg.expand();
@@ -116,7 +116,9 @@ export default function App() {
           setActualRole(user.role);
           setRole(user.role);
           setTab(user.role === 'admin' || user.role === 'teacher' ? 'dashboard' : 'lms');
-          await loadLiveData(user.role);
+          if (user.role !== 'admin' && user.role !== 'teacher') {
+            await loadLiveData(user.role);
+          }
         }
       } catch {}
       setAuthChecked(true);
@@ -239,7 +241,9 @@ export default function App() {
       setRole(user.role);
       setTab('dashboard');
       setPasswordInput('');
-      await loadLiveData(user.role);
+      if (user.role !== 'admin' && user.role !== 'teacher') {
+        await loadLiveData(user.role);
+      }
     } catch (err) {
       setLoginError(err.message || 'Parol noto‘g‘ri');
     } finally {
@@ -251,6 +255,7 @@ export default function App() {
     logout();
     setActualRole(null);
     setRole('parent');
+    setUseNewPortal(true);
   }
 
   const centerIncome = transactions.filter((t) => t.type === 'income').reduce((a, b) => a + Number(b.amount), 0);
@@ -513,35 +518,26 @@ export default function App() {
 
   if (!actualRole && !inTelegram) {
     return (
-      <div className="app-shell" style={{ maxWidth: 420, paddingTop: 60 }}>
-        <div className="card" style={{ borderColor: 'var(--border-gold)' }}>
-          <div className="brand" style={{ marginBottom: 18 }}>
-            <div className="brand-badge">S</div>
-            <div>
-              <div className="brand-title">SMARTIX TEACHER CRM</div>
-              <div className="brand-sub">Admin Web Paneli</div>
-            </div>
-          </div>
-          <form onSubmit={handleAdminLogin}>
-            <div style={{ marginBottom: 12 }}>
-              <input
-                className="input"
-                type="password"
-                placeholder="Admin parolini kiriting..."
-                value={passwordInput}
-                onChange={(e) => setPasswordInput(e.target.value)}
-                autoFocus
-              />
-            </div>
-            {loginError && (
-              <div style={{ color: 'var(--red)', fontSize: 13, marginBottom: 10 }}>{loginError}</div>
-            )}
-            <button className="btn btn-gold" style={{ width: '100%' }} type="submit" disabled={loginLoading}>
-              <Lock size={15} /> {loginLoading ? 'Tekshirilmoqda...' : 'Kirish'}
-            </button>
-          </form>
-        </div>
-      </div>
+      <PortalLogin
+        value={passwordInput}
+        error={loginError}
+        loading={loginLoading}
+        onChange={setPasswordInput}
+        onSubmit={handleAdminLogin}
+      />
+    );
+  }
+
+  if (actualRole && (role === 'admin' || role === 'teacher') && useNewPortal) {
+    return (
+      <PortalApp
+        role={actualRole}
+        onLogout={handleLogout}
+        onOpenLegacy={async () => {
+          await loadLiveData(actualRole);
+          setUseNewPortal(false);
+        }}
+      />
     );
   }
 
@@ -564,6 +560,11 @@ export default function App() {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          {actualRole && (role === 'admin' || role === 'teacher') && !useNewPortal && (
+            <button className="btn btn-ghost btn-sm" onClick={() => setUseNewPortal(true)}>
+              Yangi portalga qaytish
+            </button>
+          )}
           {actualRole === 'admin' && (
             <div className="role-pills">
               {[

@@ -1,4 +1,8 @@
-const API_BASE = 'https://smartix-crm.onrender.com/api';
+const API_BASE = (
+  import.meta.env.VITE_API_BASE_URL
+  || import.meta.env.VITE_API_URL
+  || 'https://smartix-crm.onrender.com/api'
+).replace(/\/$/, '');
 
 function getInitData() {
   return window.Telegram?.WebApp?.initData || '';
@@ -16,10 +20,15 @@ export async function apiRequest(path, options = {}) {
     ...(options.headers || {}),
   };
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...options,
-    headers,
-  });
+  let res;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch {
+    throw new Error(`Serverga ulanib bo‘lmadi (${API_BASE}). Internet, API manzili va server holatini tekshiring.`);
+  }
 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

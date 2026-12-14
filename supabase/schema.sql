@@ -20,9 +20,15 @@ CREATE TABLE IF NOT EXISTS students (
   phone TEXT,
   school TEXT,
   grade TEXT,
+  birth_date DATE,
+  notes TEXT,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'graduated')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE students
+  ADD COLUMN IF NOT EXISTS birth_date DATE,
+  ADD COLUMN IF NOT EXISTS notes TEXT;
 
 -- 3. O'quvchining oila a'zolari (Ota, Ona, Aka — bir nechta raqam)
 CREATE TABLE IF NOT EXISTS student_contacts (

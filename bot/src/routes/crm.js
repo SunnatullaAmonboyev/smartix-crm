@@ -183,10 +183,21 @@ router.get('/teachers', requireRole('admin'), async (req, res) => {
 
 router.post('/teachers', requireRole('admin'), async (req, res) => {
   const { telegram_id, full_name, phone } = req.body || {};
-  if (!telegram_id || !full_name) {
+  const cleanTelegramId = String(telegram_id || '').trim();
+  if (!/^\d+$/.test(cleanTelegramId) || !Number.isSafeInteger(Number(cleanTelegramId)) || !full_name) {
     return res.status(400).json({
       error: 'Telegram ID va ism-familiya majburiy',
     });
+  }
+
+  const { data: existingUser, error: existingUserError } = await supabase
+    .from('users')
+    .select('id, role')
+    .eq('telegram_id', Number(cleanTelegramId))
+    .maybeSingle();
+  if (existingUserError) return res.status(500).json({ error: 'Foydalanuvchini tekshirib bo‘lmadi' });
+  if (existingUser?.role === 'admin') {
+    return res.status(409).json({ error: 'Administrator hisobini o‘qituvchi qilib o‘zgartirib bo‘lmaydi' });
   }
 
   const { data, error } = await supabase
@@ -194,7 +205,7 @@ router.post('/teachers', requireRole('admin'), async (req, res) => {
     .upsert(
       [
         {
-          telegram_id: Number(telegram_id),
+          telegram_id: Number(cleanTelegramId),
           full_name: String(full_name).trim(),
           phone: normalizePhone(phone) || null,
           role: 'teacher',
@@ -220,7 +231,69 @@ router.post('/teachers', requireRole('admin'), async (req, res) => {
   res.status(201).json({ teacher: data });
 });
 
+router.put('/teachers/:id', requireRole('admin'), async (req, res) => {
+  const { full_name, telegram_id, phone } = req.body || {};
+  const updates = {};
+
+  if (full_name !== undefined) {
+    const cleanName = String(full_name).trim();
+    if (!cleanName) return res.status(400).json({ error: 'Ism-familiya bo‘sh bo‘lmasligi kerak' });
+    updates.full_name = cleanName;
+  }
+
+  if (telegram_id !== undefined) {
+    const cleanTelegramId = String(telegram_id).trim();
+    if (!/^\d+$/.test(cleanTelegramId) || !Number.isSafeInteger(Number(cleanTelegramId))) {
+      return res.status(400).json({ error: 'Telegram ID noto‘g‘ri' });
+    }
+    updates.telegram_id = Number(cleanTelegramId);
+  }
+
+  if (phone !== undefined) updates.phone = normalizePhone(phone) || null;
+  if (Object.keys(updates).length === 0) {
+    return res.status(400).json({ error: 'Yangilash uchun ma’lumot berilmadi' });
+  }
+
+  const { data, error } = await supabase
+    .from('users')
+    .update(updates)
+    .eq('id', req.params.id)
+    .eq('role', 'teacher')
+    .select('id, telegram_id, full_name, phone, role')
+    .maybeSingle();
+
+  if (error) return res.status(400).json({ error: 'O‘qituvchini yangilab bo‘lmadi' });
+  if (!data) return res.status(404).json({ error: 'O‘qituvchi topilmadi' });
+
+  await logAudit({
+    userId: req.user.id,
+    action: 'TEACHER_UPDATED',
+    entity: 'users',
+    entityId: data.id,
+    details: updates,
+  });
+
+  res.json({ teacher: data });
+});
+
 router.delete('/teachers/:id', requireRole('admin'), async (req, res) => {
+  const { data: teacher, error: teacherLookupError } = await supabase
+    .from('users')
+    .select('id')
+    .eq('id', req.params.id)
+    .eq('role', 'teacher')
+    .maybeSingle();
+  if (teacherLookupError) return res.status(500).json({ error: 'O‘qituvchini tekshirib bo‘lmadi' });
+  if (!teacher) return res.status(404).json({ error: 'O‘qituvchi topilmadi' });
+
+  const { error: groupError } = await supabase
+    .from('groups')
+    .update({ teacher_id: null })
+    .eq('teacher_id', req.params.id);
+  if (groupError) {
+    return res.status(400).json({ error: 'O‘qituvchining guruhlarini ajratib bo‘lmadi' });
+  }
+
   const { error } = await supabase
     .from('users')
     .update({ role: 'parent' })
@@ -280,6 +353,17 @@ router.post('/groups', requireRole('admin'), async (req, res) => {
   const cleanFee = Number(monthly_fee || 0);
   const cleanLessons = Number(lessons_per_cycle || 13);
 
+  if (teacher_id) {
+    const { data: teacher, error: teacherError } = await supabase
+      .from('users')
+      .select('id')
+      .eq('id', teacher_id)
+      .eq('role', 'teacher')
+      .maybeSingle();
+    if (teacherError) return res.status(500).json({ error: 'O‘qituvchini tekshirib bo‘lmadi' });
+    if (!teacher) return res.status(400).json({ error: 'Tanlangan o‘qituvchi topilmadi' });
+  }
+
   if (!Number.isFinite(cleanFee) || cleanFee < 0) {
     return res.status(400).json({ error: 'To‘lov summasi noto‘g‘ri' });
   }
@@ -293,7 +377,7 @@ router.post('/groups', requireRole('admin'), async (req, res) => {
     .insert([
       {
         subject_id,
-        teacher_id: teacher_id || req.user.id,
+        teacher_id: teacher_id || null,
         name: String(name).trim(),
         monthly_fee: cleanFee,
         lessons_per_cycle: cleanLessons,
@@ -318,11 +402,24 @@ router.post('/groups', requireRole('admin'), async (req, res) => {
 });
 
 router.put('/groups/:id', requireRole('admin'), async (req, res) => {
-  const { name, monthly_fee, lessons_per_cycle } = req.body || {};
+  const { name, subject_id, monthly_fee, lessons_per_cycle, teacher_id } = req.body || {};
   const updates = {};
 
   if (name !== undefined) {
-    updates.name = String(name).trim();
+    const cleanName = String(name).trim();
+    if (!cleanName) return res.status(400).json({ error: 'Guruh nomi bo‘sh bo‘lmasligi kerak' });
+    updates.name = cleanName;
+  }
+
+  if (subject_id !== undefined) {
+    const { data: subject, error: subjectError } = await supabase
+      .from('subjects')
+      .select('id')
+      .eq('id', subject_id)
+      .maybeSingle();
+    if (subjectError) return res.status(500).json({ error: 'Fanni tekshirib bo‘lmadi' });
+    if (!subject) return res.status(400).json({ error: 'Tanlangan fan topilmadi' });
+    updates.subject_id = subject_id;
   }
 
   if (monthly_fee !== undefined) {
@@ -339,6 +436,20 @@ router.put('/groups/:id', requireRole('admin'), async (req, res) => {
       return res.status(400).json({ error: 'Darslar soni noto‘g‘ri' });
     }
     updates.lessons_per_cycle = cleanLessons;
+  }
+
+  if (teacher_id !== undefined) {
+    if (teacher_id) {
+      const { data: teacher, error: teacherError } = await supabase
+        .from('users')
+        .select('id')
+        .eq('id', teacher_id)
+        .eq('role', 'teacher')
+        .maybeSingle();
+      if (teacherError) return res.status(500).json({ error: 'O‘qituvchini tekshirib bo‘lmadi' });
+      if (!teacher) return res.status(400).json({ error: 'Tanlangan o‘qituvchi topilmadi' });
+    }
+    updates.teacher_id = teacher_id || null;
   }
 
   const { data, error } = await supabase
@@ -381,6 +492,89 @@ router.delete('/groups/:id', requireRole('admin'), async (req, res) => {
   });
 
   res.json({ archived: true });
+});
+
+router.post('/groups/:id/students', requireRole('admin', 'teacher'), async (req, res) => {
+  try {
+    const studentIds = [...new Set((req.body?.student_ids || []).filter((id) => typeof id === 'string'))];
+    if (!studentIds.length) {
+      return res.status(400).json({ error: 'Kamida bitta o‘quvchini tanlang' });
+    }
+
+    if (!(await teacherCanAccessGroup(req, req.params.id))) {
+      return res.status(403).json({ error: 'Bu guruh sizga biriktirilmagan' });
+    }
+
+    for (const studentId of studentIds) {
+      if (!(await teacherCanAccessStudent(req, studentId))) {
+        return res.status(403).json({ error: 'Tanlangan o‘quvchiga ruxsatingiz yo‘q' });
+      }
+    }
+
+    const { data: existing, error: existingError } = await supabase
+      .from('enrollments')
+      .select('student_id, status')
+      .eq('group_id', req.params.id)
+      .in('student_id', studentIds);
+    if (existingError) throw existingError;
+
+    const { data: enrolled, error } = await supabase
+      .from('enrollments')
+      .upsert(
+        studentIds.map((student_id) => ({ student_id, group_id: req.params.id, status: 'active' })),
+        { onConflict: 'student_id,group_id' },
+      )
+      .select('student_id, group_id, status');
+    if (error) throw error;
+
+    await logAudit({
+      userId: req.user.id,
+      action: 'GROUP_STUDENTS_ADDED',
+      entity: 'enrollments',
+      entityId: req.params.id,
+      details: { student_ids: studentIds },
+    });
+
+    res.status(200).json({
+      enrollments: enrolled || [],
+      restoredCount: (existing || []).filter((item) => item.status === 'left').length,
+    });
+  } catch (err) {
+    console.error('Guruhga o‘quvchi qo‘shish xatosi:', err.message);
+    res.status(500).json({ error: 'O‘quvchilarni guruhga qo‘shib bo‘lmadi' });
+  }
+});
+
+router.delete('/groups/:id/students/:studentId', requireRole('admin', 'teacher'), async (req, res) => {
+  try {
+    if (!(await teacherCanAccessGroup(req, req.params.id))) {
+      return res.status(403).json({ error: 'Bu guruh sizga biriktirilmagan' });
+    }
+
+    const { data, error } = await supabase
+      .from('enrollments')
+      .update({ status: 'left' })
+      .eq('group_id', req.params.id)
+      .eq('student_id', req.params.studentId)
+      .eq('status', 'active')
+      .select('id')
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Faol a’zolik topilmadi' });
+
+    await logAudit({
+      userId: req.user.id,
+      action: 'GROUP_STUDENT_REMOVED',
+      entity: 'enrollments',
+      entityId: data.id,
+      details: { group_id: req.params.id, student_id: req.params.studentId },
+    });
+    res.json({ removed: true });
+  } catch (err) {
+    console.error('Guruhdan o‘quvchi chiqarish xatosi:', err.message);
+    res.status(500).json({ error: 'O‘quvchini guruhdan chiqarib bo‘lmadi' });
+  }
 });
 
 // --- O'QUVCHILAR ---
@@ -438,6 +632,7 @@ router.post('/students', requireRole('admin', 'teacher'), async (req, res) => {
       school,
       grade,
       group_id,
+      group_ids = [],
       contacts = [],
     } = req.body || {};
 
@@ -447,9 +642,14 @@ router.post('/students', requireRole('admin', 'teacher'), async (req, res) => {
       });
     }
 
-    if (group_id) {
+    const groupIds = [...new Set([
+      ...(Array.isArray(group_ids) ? group_ids : []),
+      ...(group_id ? [group_id] : []),
+    ].filter((id) => typeof id === 'string' && id))];
+
+    for (const assignedGroupId of groupIds) {
       try {
-        const canAccess = await teacherCanAccessGroup(req, group_id);
+        const canAccess = await teacherCanAccessGroup(req, assignedGroupId);
         if (!canAccess) {
           return res.status(403).json({
             error: 'Bu guruh sizga biriktirilmagan',
@@ -473,6 +673,8 @@ router.post('/students', requireRole('admin', 'teacher'), async (req, res) => {
           phone: normalizePhone(phone) || null,
           school: school ? String(school).trim() : null,
           grade: grade ? String(grade).trim() : null,
+          birth_date: req.body?.birth_date || null,
+          notes: req.body?.notes ? String(req.body.notes).trim() : null,
         },
       ])
       .select()
@@ -500,10 +702,10 @@ router.post('/students', requireRole('admin', 'teacher'), async (req, res) => {
       if (contactErr) throw contactErr;
     }
 
-    if (group_id) {
+    if (groupIds.length) {
       const { error: enrollmentErr } = await supabase
         .from('enrollments')
-        .insert([{ student_id: student.id, group_id }]);
+        .insert(groupIds.map((assignedGroupId) => ({ student_id: student.id, group_id: assignedGroupId })));
 
       if (enrollmentErr) throw enrollmentErr;
     }
@@ -536,7 +738,7 @@ router.put('/students/:id', requireRole('admin', 'teacher'), async (req, res) =>
       });
     }
 
-    const { full_name, phone, school, grade, status } = req.body || {};
+    const { full_name, phone, school, grade, status, birth_date, notes } = req.body || {};
     const updates = {};
 
     if (full_name !== undefined) {
@@ -553,6 +755,14 @@ router.put('/students/:id', requireRole('admin', 'teacher'), async (req, res) =>
 
     if (grade !== undefined) {
       updates.grade = String(grade).trim() || null;
+    }
+
+    if (birth_date !== undefined) {
+      updates.birth_date = birth_date || null;
+    }
+
+    if (notes !== undefined) {
+      updates.notes = String(notes).trim() || null;
     }
 
     if (['active', 'paused', 'graduated'].includes(status)) {
