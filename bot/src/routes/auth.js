@@ -183,11 +183,12 @@ router.post('/login', async (req, res) => {
 
     const isAdmin = isTelegramAdmin(tgUser);
 
-    const { data: existingUser } = await supabase
+    const { data: existingUser, error: existingUserError } = await supabase
       .from('users')
       .select('*')
       .eq('telegram_id', tgUser.id)
       .maybeSingle();
+    if (existingUserError) throw existingUserError;
 
     let user;
 
@@ -248,10 +249,11 @@ router.post('/login', async (req, res) => {
 
 router.post('/logout', authMiddleware, async (req, res) => {
   try {
-    await supabase
+    const { error: logoutError } = await supabase
       .from('users')
       .update({ active_session_token: null })
       .eq('id', req.user.id);
+    if (logoutError) throw logoutError;
 
     await logAudit({
       userId: req.user.id,

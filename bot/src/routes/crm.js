@@ -10,15 +10,23 @@ function normalizePhone(phone) {
   return String(phone || '').replace(/\D/g, '');
 }
 
+function isValidDateOnly(value) {
+  if (!value) return true;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 async function generateUniqueStudentCode() {
   for (let i = 0; i < 15; i++) {
     const code = String(Math.floor(1000 + Math.random() * 9000));
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('students')
       .select('id')
       .eq('student_code', code)
       .maybeSingle();
 
+    if (error) throw error;
     if (!data) return code;
   }
 
@@ -206,7 +214,7 @@ router.post('/teachers', requireRole('admin'), async (req, res) => {
       [
         {
           telegram_id: Number(cleanTelegramId),
-          full_name: String(full_name).trim(),
+          full_name: cleanName,
           phone: normalizePhone(phone) || null,
           role: 'teacher',
         },
@@ -343,15 +351,16 @@ router.post('/groups', requireRole('admin'), async (req, res) => {
     monthly_fee,
     lessons_per_cycle = 13,
   } = req.body || {};
+  const cleanName = String(name || '').trim();
 
-  if (!subject_id || !name) {
+  if (!subject_id || !cleanName) {
     return res.status(400).json({
       error: 'Fan va guruh nomi majburiy',
     });
   }
 
-  const cleanFee = Number(monthly_fee || 0);
-  const cleanLessons = Number(lessons_per_cycle || 13);
+  const cleanFee = Number(monthly_fee === undefined || monthly_fee === '' ? 0 : monthly_fee);
+  const cleanLessons = Number(lessons_per_cycle === undefined || lessons_per_cycle === '' ? 13 : lessons_per_cycle);
 
   if (teacher_id) {
     const { data: teacher, error: teacherError } = await supabase
@@ -378,7 +387,7 @@ router.post('/groups', requireRole('admin'), async (req, res) => {
       {
         subject_id,
         teacher_id: teacher_id || null,
-        name: String(name).trim(),
+        name: cleanName,
         monthly_fee: cleanFee,
         lessons_per_cycle: cleanLessons,
       },
@@ -580,7 +589,10 @@ router.delete('/groups/:id/students/:studentId', requireRole('admin', 'teacher')
 // --- O'QUVCHILAR ---
 router.get('/students', requireRole('admin', 'teacher'), async (req, res) => {
   try {
-    const search = String(req.query.search || '').trim();
+    const search = String(req.query.search || '')
+      .replace(/[,%()]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
     let query;
 
     if (req.user.role === 'teacher') {
@@ -595,6 +607,7 @@ router.get('/students', requireRole('admin', 'teacher'), async (req, res) => {
         .select(
           '*, student_contacts(*), enrollments(*, groups(name, monthly_fee, lessons_per_cycle))'
         )
+        .eq('status', 'active')
         .in('id', studentIds)
         .order('created_at', { ascending: false });
     } else {
@@ -636,10 +649,26 @@ router.post('/students', requireRole('admin', 'teacher'), async (req, res) => {
       contacts = [],
     } = req.body || {};
 
-    if (!full_name) {
+    const cleanName = String(full_name || '').trim();
+    if (!cleanName) {
       return res.status(400).json({
         error: 'O‘quvchining ism-familiyasi majburiy',
       });
+    }
+    if (birth_date && !isValidDateOnly(birth_date)) {
+      return res.status(400).json({ error: 'Tug‘ilgan sana noto‘g‘ri' });
+    }
+    if (contacts !== undefined && !Array.isArray(contacts)) {
+      return res.status(400).json({ error: 'Kontaktlar ro‘yxati noto‘g‘ri' });
+    }
+    const cleanContacts = (contacts || []).map((contact) => ({
+      phone: normalizePhone(contact?.phone),
+      relation: ['father', 'mother', 'brother', 'other'].includes(contact?.relation)
+        ? contact.relation
+        : 'other',
+    }));
+    if (cleanContacts.some((contact) => contact.phone.length < 9)) {
+      return res.status(400).json({ error: 'Kontakt telefon raqami noto‘g‘ri' });
     }
 
     const groupIds = [...new Set([
@@ -682,22 +711,18 @@ router.post('/students', requireRole('admin', 'teacher'), async (req, res) => {
 
     if (stuErr) throw stuErr;
 
-    const cleanContacts = contacts
+    const contactRows = cleanContacts
       .map((contact) => ({
         student_id: student.id,
-        phone: normalizePhone(contact.phone),
-        relation: ['father', 'mother', 'brother', 'other'].includes(
-          contact.relation
-        )
-          ? contact.relation
-          : 'other',
+        phone: contact.phone,
+        relation: contact.relation,
       }))
-      .filter((contact) => contact.phone.length >= 9);
+      .filter((contact, index, list) => list.findIndex((item) => item.phone === contact.phone) === index);
 
-    if (cleanContacts.length > 0) {
+    if (contactRows.length > 0) {
       const { error: contactErr } = await supabase
         .from('student_contacts')
-        .upsert(cleanContacts, { onConflict: 'student_id,phone' });
+        .upsert(contactRows, { onConflict: 'student_id,phone' });
 
       if (contactErr) throw contactErr;
     }
@@ -742,7 +767,9 @@ router.put('/students/:id', requireRole('admin', 'teacher'), async (req, res) =>
     const updates = {};
 
     if (full_name !== undefined) {
-      updates.full_name = String(full_name).trim();
+      const cleanName = String(full_name).trim();
+      if (!cleanName) return res.status(400).json({ error: 'Ism-familiya bo‘sh bo‘lmasligi kerak' });
+      updates.full_name = cleanName;
     }
 
     if (phone !== undefined) {
@@ -758,6 +785,9 @@ router.put('/students/:id', requireRole('admin', 'teacher'), async (req, res) =>
     }
 
     if (birth_date !== undefined) {
+      if (!isValidDateOnly(birth_date)) {
+        return res.status(400).json({ error: 'Tug‘ilgan sana noto‘g‘ri' });
+      }
       updates.birth_date = birth_date || null;
     }
 
@@ -769,6 +799,9 @@ router.put('/students/:id', requireRole('admin', 'teacher'), async (req, res) =>
       updates.status = status;
     }
 
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: 'Yangilash uchun ma’lumot berilmadi' });
+    }
     const { data, error } = await supabase
       .from('students')
       .update(updates)
@@ -799,25 +832,25 @@ router.put('/students/:id', requireRole('admin', 'teacher'), async (req, res) =>
 });
 
 router.delete('/students/:id', requireRole('admin'), async (req, res) => {
-  const { error } = await supabase
-    .from('students')
-    .delete()
-    .eq('id', req.params.id);
+  const { data: archived, error } = await supabase.rpc('archive_student', {
+    p_student_id: req.params.id,
+  });
 
   if (error) {
     return res.status(400).json({
-      error: 'O‘quvchini o‘chirib bo‘lmadi',
+      error: 'O‘quvchini arxivlab bo‘lmadi',
     });
   }
+  if (!archived) return res.status(404).json({ error: 'O‘quvchi topilmadi' });
 
   await logAudit({
     userId: req.user.id,
-    action: 'STUDENT_DELETED',
+    action: 'STUDENT_ARCHIVED',
     entity: 'students',
     entityId: req.params.id,
   });
 
-  res.json({ deleted: true });
+  res.json({ archived: true });
 });
 
 router.post('/students/:id/contacts', requireRole(
@@ -841,22 +874,29 @@ router.post('/students/:id/contacts', requireRole(
       });
     }
 
-    const { data, error } = await supabase
+    const cleanRelation = ['father', 'mother', 'brother', 'other'].includes(relation)
+      ? relation
+      : 'other';
+    const { data: existing, error: existingError } = await supabase
       .from('student_contacts')
-      .upsert(
-        [
-          {
-            student_id: req.params.id,
-            phone: cleanPhone,
-            relation: ['father', 'mother', 'brother', 'other'].includes(relation)
-              ? relation
-              : 'other',
-          },
-        ],
-        { onConflict: 'student_id,phone' }
-      )
-      .select()
-      .single();
+      .select('id')
+      .eq('student_id', req.params.id)
+      .eq('phone', cleanPhone)
+      .maybeSingle();
+    if (existingError) throw existingError;
+
+    const { data, error } = existing
+      ? await supabase
+          .from('student_contacts')
+          .update({ relation: cleanRelation })
+          .eq('id', existing.id)
+          .select()
+          .single()
+      : await supabase
+          .from('student_contacts')
+          .insert([{ student_id: req.params.id, phone: cleanPhone, relation: cleanRelation }])
+          .select()
+          .single();
 
     if (error) {
       return res.status(400).json({
@@ -880,6 +920,40 @@ router.post('/students/:id/contacts', requireRole(
     res.status(500).json({
       error: 'Kontaktni saqlab bo‘lmadi',
     });
+  }
+});
+
+router.delete('/students/:id/contacts/:contactId', requireRole('admin', 'teacher'), async (req, res) => {
+  try {
+    const canAccess = await teacherCanAccessStudent(req, req.params.id);
+    if (!canAccess) {
+      return res.status(403).json({ error: 'Bu o‘quvchiga ruxsatingiz yo‘q' });
+    }
+
+    const { data, error } = await supabase
+      .from('student_contacts')
+      .delete()
+      .eq('id', req.params.contactId)
+      .eq('student_id', req.params.id)
+      .in('relation', ['father', 'mother'])
+      .select('id')
+      .maybeSingle();
+
+    if (error) throw error;
+    if (!data) return res.status(404).json({ error: 'Ota-ona kontakti topilmadi' });
+
+    await logAudit({
+      userId: req.user.id,
+      action: 'STUDENT_CONTACT_REMOVED',
+      entity: 'student_contacts',
+      entityId: data.id,
+      details: { student_id: req.params.id },
+    });
+
+    res.json({ removed: true });
+  } catch (err) {
+    console.error('Kontaktni o‘chirish xatosi:', err.message);
+    res.status(500).json({ error: 'Kontaktni o‘chirishda xatolik' });
   }
 });
 

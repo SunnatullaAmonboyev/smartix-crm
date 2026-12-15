@@ -7,7 +7,7 @@ function verifyTelegramInitData(initData, botToken) {
 
   const params = new URLSearchParams(initData);
   const hash = params.get('hash');
-  if (!hash) return null;
+  if (!/^[\da-f]{64}$/i.test(hash || '')) return null;
 
   params.delete('hash');
   const dataCheckString = Array.from(params.entries())
@@ -33,13 +33,18 @@ function verifyTelegramInitData(initData, botToken) {
 
   const authDate = Number(params.get('auth_date') || 0);
   const nowSeconds = Math.floor(Date.now() / 1000);
-  if (nowSeconds - authDate > 86400) {
+  if (!Number.isSafeInteger(authDate) || authDate <= 0 || nowSeconds - authDate > 86400 || authDate - nowSeconds > 60) {
     return null;
   }
 
   const userRaw = params.get('user');
   if (!userRaw) return null;
-  return JSON.parse(userRaw);
+  try {
+    const user = JSON.parse(userRaw);
+    return user && Number.isSafeInteger(user.id) && user.id > 0 ? user : null;
+  } catch {
+    return null;
+  }
 }
 
 async function authMiddleware(req, res, next) {
@@ -109,8 +114,9 @@ async function authMiddleware(req, res, next) {
 }
 
 function requireRole(...allowedRoles) {
+  const roles = allowedRoles.flat();
   return (req, res, next) => {
-    if (!req.user || !allowedRoles.includes(req.user.role)) {
+    if (!req.user || !roles.includes(req.user.role)) {
       return res.status(403).json({ error: 'Bu amal uchun sizda ruxsat yo‘q' });
     }
     next();

@@ -2,6 +2,7 @@ const express = require('express');
 const supabase = require('../config/supabase');
 const { authMiddleware, requireRole } = require('../middleware/auth');
 const { logAudit } = require('../utils/audit');
+const { sendPrivateMessage } = require('../utils/telegramDelivery');
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -64,6 +65,40 @@ router.post('/results', requireRole('admin', 'teacher'), async (req, res) => {
     if (!material_id || !student_id || score === undefined) {
       return res.status(400).json({ error: 'Material, o‘quvchi va ball majburiy' });
     }
+    const cleanScore = Number(score);
+    const cleanMaxScore = Number(max_score);
+    if (!Number.isFinite(cleanScore) || !Number.isFinite(cleanMaxScore) || cleanMaxScore <= 0 || cleanScore < 0 || cleanScore > cleanMaxScore) {
+      return res.status(400).json({ error: 'Ball va maksimal ball noto‘g‘ri' });
+    }
+
+    const { data: material, error: materialError } = await supabase
+      .from('lms_materials')
+      .select('id')
+      .eq('id', material_id)
+      .maybeSingle();
+    if (materialError) throw materialError;
+    if (!material) return res.status(404).json({ error: 'Material topilmadi' });
+
+    const { data: student, error: studentError } = await supabase
+      .from('students')
+      .select('id')
+      .eq('id', student_id)
+      .maybeSingle();
+    if (studentError) throw studentError;
+    if (!student) return res.status(404).json({ error: 'O‘quvchi topilmadi' });
+
+    if (req.user.role === 'teacher') {
+      const { data: enrollment, error: enrollmentError } = await supabase
+        .from('enrollments')
+        .select('id, groups!inner(teacher_id)')
+        .eq('student_id', student_id)
+        .eq('status', 'active')
+        .eq('groups.teacher_id', req.user.id)
+        .limit(1)
+        .maybeSingle();
+      if (enrollmentError) throw enrollmentError;
+      if (!enrollment) return res.status(403).json({ error: 'Bu o‘quvchiga natija kiritish huquqingiz yo‘q' });
+    }
 
     const { data: result, error } = await supabase
       .from('test_results')
@@ -71,8 +106,8 @@ router.post('/results', requireRole('admin', 'teacher'), async (req, res) => {
         {
           material_id,
           student_id,
-          score: Number(score),
-          max_score: Number(max_score),
+          score: cleanScore,
+          max_score: cleanMaxScore,
         },
       ])
       .select('*, lms_materials(title), students(full_name, student_contacts(telegram_chat_id))')
@@ -91,7 +126,11 @@ router.post('/results', requireRole('admin', 'teacher'), async (req, res) => {
         `📖 Mavzu: ${result.lms_materials?.title || ''}\n` +
         `🏆 Natija: ${result.score} / ${result.max_score}`;
       for (const chatId of chatIds) {
-        bot.telegram.sendMessage(chatId, msg).catch(() => {});
+        try {
+          await sendPrivateMessage(bot, chatId, msg);
+        } catch (notifyError) {
+          console.error('LMS natija xabari yuborilmadi:', notifyError.message);
+        }
       }
     }
 
@@ -103,10 +142,11 @@ router.post('/results', requireRole('admin', 'teacher'), async (req, res) => {
 
 // O'quvchi/Ota-ona natijalari
 router.get('/results/my', async (req, res) => {
-  const { data: contacts } = await supabase
+  const { data: contacts, error: contactsError } = await supabase
     .from('student_contacts')
     .select('student_id')
     .eq('telegram_chat_id', req.user.telegram_id);
+  if (contactsError) return res.status(500).json({ error: 'O‘quvchi kontaktlarini tekshirib bo‘lmadi' });
 
   const studentIds = (contacts || []).map((c) => c.student_id);
   if (studentIds.length === 0) return res.json({ results: [] });

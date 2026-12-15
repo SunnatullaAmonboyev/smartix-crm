@@ -1,8 +1,12 @@
 ﻿const express = require('express');
+const crypto = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
 const { Telegraf } = require('telegraf');
 const { authMiddleware, requireRole } = require('../middleware/auth');
 const { generateTestReportPdf } = require('../utils/pdfReport');
+const { parseTashkentDateTime } = require('../utils/testSchedule');
+const { broadcastDocument, broadcastMessage } = require('../utils/telegramDelivery');
+const { normalizeAnswerKey } = require('../utils/testWizard');
 
 const router = express.Router();
 
@@ -12,19 +16,42 @@ const supabase = createClient(
 );
 
 const bot = process.env.BOT_TOKEN ? new Telegraf(process.env.BOT_TOKEN) : null;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function escapeHtml(value) {
+  return String(value || '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[character]);
+}
+
+async function fetchAllRows(buildQuery) {
+  const rows = [];
+  const pageSize = 1000;
+  let offset = 0;
+  while (true) {
+    const { data, error } = await buildQuery().range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    rows.push(...(data || []));
+    if (!data || data.length < pageSize) return rows;
+    offset += pageSize;
+  }
+}
 
 async function generateUniqueTestCode() {
   for (let i = 0; i < 15; i++) {
-    const code = Math.floor(100 + Math.random() * 900);
-    const { data } = await supabase
+    const code = crypto.randomInt(100, 10000);
+    const { data, error } = await supabase
       .from('online_tests')
       .select('id')
       .eq('test_code', code)
       .maybeSingle();
+    if (error) throw error;
     if (!data) return code;
   }
-  return Math.floor(1000 + Math.random() * 9000);
+  throw new Error('Noyob test kodi yaratib bo‘lmadi');
 }
 
 function buildPodiumCaption(test, submissions) {
@@ -34,7 +61,7 @@ function buildPodiumCaption(test, submissions) {
   const lines = [
     `🏆 <b>OLIMPIADA NATIJALARI</b>`,
     ``,
-    `📚 <b>${test.title}</b> (Kod: #${test.test_code || '---'})`,
+    `📚 <b>${escapeHtml(test.title)}</b> (Kod: #${test.test_code || '---'})`,
     `👥 Qatnashdi: <b>${total} nafar o‘quvchi</b>`,
     ``,
   ];
@@ -49,23 +76,20 @@ function buildPodiumCaption(test, submissions) {
     const medals = ['🥇', '🥈', '🥉'];
     lines.push(`<b>Eng yaxshi natijalar:</b>`);
     podium.forEach((s, i) => {
-      lines.push(`${medals[i]} ${i + 1}. ${s.student_name || "Noma'lum"} — <b>${s.correct_count}/${maxScore}</b>`);
+      lines.push(`${medals[i]} ${i + 1}. ${escapeHtml(s.student_name || "Noma'lum")} — <b>${s.correct_count}/${maxScore}</b>`);
     });
 
     if (others.length > 0) {
       lines.push(``);
       lines.push(`<b>Yuqori o‘rinlar:</b>`);
       others.forEach((s, i) => {
-        lines.push(`🏅 ${i + 4}. ${s.student_name || "Noma'lum"} — <b>${s.correct_count}/${maxScore}</b>`);
+        lines.push(`🏅 ${i + 4}. ${escapeHtml(s.student_name || "Noma'lum")} — <b>${s.correct_count}/${maxScore}</b>`);
       });
     }
   }
 
   lines.push(``);
   lines.push(`👏 Barcha bilimdon o‘quvchilarimizni tabriklaymiz!`);
-  if (process.env.CHANNEL_USERNAME) {
-    lines.push(`@${process.env.CHANNEL_USERNAME.replace(/^@/, '')}`);
-  }
 
   return lines.join('\n');
 }
@@ -82,14 +106,13 @@ async function publishTestResults(testId) {
     return { alreadyPublished: true, totalSubmissions: 0, sentCount: 0 };
   }
 
-  const { data: rawSubs, error: subErr } = await supabase
+  const rawSubs = await fetchAllRows(() => supabase
     .from('test_submissions')
     .select('*')
-    .eq('test_id', testId);
+    .eq('test_id', testId)
+    .order('submitted_at', { ascending: true }));
 
-  if (subErr) throw subErr;
-
-  const submissions = (rawSubs || []).sort((a, b) => {
+  const submissions = rawSubs.sort((a, b) => {
     const diff = (Number(b.correct_count) || 0) - (Number(a.correct_count) || 0);
     if (diff !== 0) return diff;
     const durA = a.duration_seconds ?? 999999;
@@ -103,69 +126,29 @@ async function publishTestResults(testId) {
   const safeTitle = (test.title || 'Olimpiada_natijalari').replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '_');
   const filename = `${safeTitle}_${test.test_code || 'report'}.pdf`;
 
-  let sentCount = 0;
+  if (!bot) throw new Error('BOT_TOKEN sozlanmagan; test natijalarini yuborib bo‘lmadi');
+  const delivery = await broadcastDocument(
+    bot,
+    supabase,
+    { source: pdfBuffer, filename },
+    { caption, parse_mode: 'HTML' }
+  );
 
-  if (bot) {
-    if (process.env.CHANNEL_USERNAME) {
-      const channelId = '@' + process.env.CHANNEL_USERNAME.replace(/^@/, '');
-      try {
-        await bot.telegram.sendDocument(
-          channelId,
-          { source: pdfBuffer, filename },
-          { caption, parse_mode: 'HTML' }
-        );
-        sentCount++;
-      } catch (e) {
-        console.error('Kanalga PDF yuborishda xato:', e.message);
-      }
-    }
-
-    const adminIds = (process.env.ADMIN_IDS || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    for (const adminId of adminIds) {
-      try {
-        await bot.telegram.sendDocument(
-          adminId,
-          { source: pdfBuffer, filename },
-          { caption, parse_mode: 'HTML' }
-        );
-        await sleep(40);
-      } catch (e) {
-        console.error(`Adminga (${adminId}) PDF yuborishda xato:`, e.message);
-      }
-    }
-
-    const { data: botUsers } = await supabase
-      .from('bot_users')
-      .select('telegram_id');
-
-    const adminSet = new Set(adminIds);
-    for (const u of botUsers || []) {
-      if (!u.telegram_id || adminSet.has(String(u.telegram_id))) continue;
-      try {
-        await bot.telegram.sendDocument(
-          u.telegram_id,
-          { source: pdfBuffer, filename },
-          { caption, parse_mode: 'HTML' }
-        );
-        sentCount++;
-        await sleep(40);
-      } catch (_) {}
-    }
-  }
-
-  await supabase
+  const { error: publishError } = await supabase
     .from('online_tests')
     .update({ results_published: true })
     .eq('id', testId);
+  if (publishError) throw publishError;
 
-  return { totalSubmissions: submissions.length, sentCount };
+  return {
+    totalSubmissions: submissions.length,
+    sentCount: delivery.sentCount,
+    failedCount: delivery.failedCount,
+    groupSent: delivery.groupSent,
+  };
 }
 
-router.get('/', authMiddleware, async (req, res) => {
+router.get('/', authMiddleware, requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const { data: tests, error } = await supabase
       .from('online_tests')
@@ -174,7 +157,8 @@ router.get('/', authMiddleware, async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    const { data: subs } = await supabase.from('test_submissions').select('test_id');
+    const { data: subs, error: subsError } = await supabase.from('test_submissions').select('test_id');
+    if (subsError) return res.status(500).json({ error: 'Test topshirishlar sonini yuklab bo‘lmadi' });
     const countMap = {};
     (subs || []).forEach((s) => {
       countMap[s.test_id] = (countMap[s.test_id] || 0) + 1;
@@ -191,47 +175,80 @@ router.get('/', authMiddleware, async (req, res) => {
   }
 });
 
-router.post('/', authMiddleware, requireRole(['admin', 'teacher']), async (req, res) => {
+router.post('/', authMiddleware, requireRole('admin'), async (req, res) => {
   try {
-    const { title, correct_answers, answer_key, question_count, ends_at, description } = req.body;
-    const rawAnswers = (correct_answers || answer_key || '').toUpperCase().replace(/[^A-D]/g, '');
+    const {
+      title,
+      correct_answers,
+      answer_key,
+      question_count,
+      duration_minutes,
+      starts_at,
+      ends_at,
+    } = req.body || {};
+    const rawAnswers = normalizeAnswerKey(correct_answers || answer_key);
 
-    if (!title || !rawAnswers) {
-      return res.status(400).json({ error: 'Sarlavha va to‘g‘ri javoblar kaliti majburiy' });
+    const startDate = parseTashkentDateTime(starts_at);
+    const endDate = parseTashkentDateTime(ends_at);
+    const qCount = question_count === undefined ? (rawAnswers?.length || 0) : Number(question_count);
+    const durationMinutes = duration_minutes === undefined
+      ? Math.ceil((new Date(endDate).getTime() - new Date(startDate).getTime()) / 60000)
+      : Number(duration_minutes);
+    if (!String(title || '').trim() || !rawAnswers || !startDate || !endDate) {
+      return res.status(400).json({ error: 'Sarlavha, javob kaliti va test boshlanish/tugash vaqti majburiy' });
+    }
+    if (
+      !Number.isInteger(qCount)
+      || qCount < 1
+      || qCount !== rawAnswers.length
+      || !Number.isInteger(durationMinutes)
+      || durationMinutes < 1
+      || new Date(startDate) >= new Date(endDate)
+    ) {
+      return res.status(400).json({ error: 'Savollar soni yoki test vaqti noto‘g‘ri' });
     }
 
-    const qCount = Number(question_count) || rawAnswers.length;
-    const testCode = await generateUniqueTestCode();
+    let created;
+    let error;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const testCode = await generateUniqueTestCode();
+      const result = await supabase
+        .from('online_tests')
+        .insert({
+          title: String(title).trim(),
+          answer_key: rawAnswers,
+          question_count: qCount,
+          duration_minutes: durationMinutes,
+          test_code: testCode,
+          starts_at: startDate,
+          ends_at: endDate,
+          results_published: false,
+        })
+        .select()
+        .single();
+      if (!result.error) {
+        created = result.data;
+        break;
+      }
+      if (result.error.code !== '23505') throw result.error;
+      error = result.error;
+    }
 
-    const { data: created, error } = await supabase
-      .from('online_tests')
-      .insert({
-        title: title.trim(),
-        correct_answers: rawAnswers,
-        question_count: qCount,
-        test_code: testCode,
-        ends_at: ends_at || null,
-        description: description || null,
-        results_published: false,
-      })
-      .select()
-      .single();
+    if (!created) throw error || new Error('Test yaratib bo‘lmadi');
 
-    if (error) return res.status(500).json({ error: error.message });
-
-    if (bot && process.env.CHANNEL_USERNAME) {
+    let notification = { sent: false, error: 'BOT_TOKEN sozlanmagan' };
+    if (bot) {
       try {
         const me = await bot.telegram.getMe();
         const botUsername = me.username;
-        const channelId = '@' + process.env.CHANNEL_USERNAME.replace(/^@/, '');
 
         const sample = rawAnswers.slice(0, 4).toLowerCase() || 'abcd';
         const deadlineText = ends_at
-          ? `\n⏰ Tugash vaqti: ${new Date(ends_at).toLocaleString('uz-UZ', { timeZone: 'Asia/Tashkent' })}`
+          ? `\n⏰ Tugash vaqti: ${new Date(endDate).toLocaleString('uz-UZ', { timeZone: 'Asia/Tashkent' })}`
           : '';
 
         const text = [
-          `🏆 <b>${created.title}</b>`,
+          `🏆 <b>${escapeHtml(created.title)}</b>`,
           ``,
           `🔢 Testlar soni: <b>${qCount} ta</b>`,
           `‼️ Test kodi: <b>${testCode}</b>${deadlineText}`,
@@ -245,7 +262,7 @@ router.post('/', authMiddleware, requireRole(['admin', 'teacher']), async (req, 
           `Barchaga omad!`,
         ].join('\n');
 
-        await bot.telegram.sendMessage(channelId, text, {
+        notification = await broadcastMessage(bot, supabase, text, {
           parse_mode: 'HTML',
           reply_markup: {
             inline_keyboard: [
@@ -259,17 +276,18 @@ router.post('/', authMiddleware, requireRole(['admin', 'teacher']), async (req, 
           },
         });
       } catch (e) {
-        console.error('Kanalga test e’loni yuborishda xato:', e.message);
+        console.error('Test yaratildi, e’lon yuborilmadi:', e.message);
+        notification = { sent: false, error: e.message };
       }
     }
 
-    res.status(201).json({ test: created });
+    res.status(201).json({ test: created, notification });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-router.get('/:id/submissions', authMiddleware, async (req, res) => {
+router.get('/:id/submissions', authMiddleware, requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('test_submissions')
@@ -296,9 +314,15 @@ router.post('/:id/publish', authMiddleware, requireRole(['admin']), async (req, 
 
 router.delete('/:id', authMiddleware, requireRole(['admin']), async (req, res) => {
   try {
-    const { error } = await supabase.from('online_tests').delete().eq('id', req.params.id);
+    const { data, error } = await supabase
+      .from('online_tests')
+      .update({ status: 'finished' })
+      .eq('id', req.params.id)
+      .select('id')
+      .maybeSingle();
     if (error) return res.status(500).json({ error: error.message });
-    res.json({ ok: true });
+    if (!data) return res.status(404).json({ error: 'Test topilmadi' });
+    res.json({ archived: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

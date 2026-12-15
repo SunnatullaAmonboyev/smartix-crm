@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS enrollments (
   group_id UUID NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
   current_cycle INT NOT NULL DEFAULT 1,
   lessons_attended_in_cycle INT NOT NULL DEFAULT 0,
+  payment_reminder_cycle INT,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'left')),
   joined_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (student_id, group_id)
@@ -191,6 +192,8 @@ CREATE TABLE IF NOT EXISTS bot_users (
   telegram_id BIGINT UNIQUE NOT NULL,
   full_name TEXT NOT NULL,
   username TEXT,
+  phone TEXT,
+  is_guest BOOLEAN NOT NULL DEFAULT false,
   referred_by BIGINT,
   referral_count INT NOT NULL DEFAULT 0,
   bonus_points INT NOT NULL DEFAULT 0,
@@ -202,16 +205,48 @@ CREATE TABLE IF NOT EXISTS online_tests (
   title TEXT NOT NULL,
   answer_key TEXT NOT NULL,
   question_count INT NOT NULL,
+  duration_minutes INT NOT NULL DEFAULT 0,
   starts_at TIMESTAMPTZ NOT NULL,
   ends_at TIMESTAMPTZ NOT NULL,
+  test_code INT,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'finished')),
   results_published BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+ALTER TABLE online_tests
+  ADD COLUMN IF NOT EXISTS test_code INT,
+  ADD COLUMN IF NOT EXISTS duration_minutes INT NOT NULL DEFAULT 0;
+
+ALTER TABLE bot_users
+  ADD COLUMN IF NOT EXISTS phone TEXT,
+  ADD COLUMN IF NOT EXISTS is_guest BOOLEAN NOT NULL DEFAULT false;
+
+ALTER TABLE enrollments
+  ADD COLUMN IF NOT EXISTS payment_reminder_cycle INT;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM online_tests
+    WHERE test_code IS NOT NULL
+    GROUP BY test_code
+    HAVING COUNT(*) > 1
+  ) THEN
+    RAISE EXCEPTION 'online_tests has duplicate test_code values; resolve them before adding the unique index';
+  END IF;
+END;
+$$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS online_tests_test_code_unique
+  ON online_tests (test_code)
+  WHERE test_code IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS test_submissions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   test_id UUID NOT NULL REFERENCES online_tests(id) ON DELETE CASCADE,
+  student_id UUID REFERENCES students(id) ON DELETE SET NULL,
   telegram_id BIGINT NOT NULL,
   student_name TEXT NOT NULL,
   answers TEXT NOT NULL,
@@ -221,6 +256,12 @@ CREATE TABLE IF NOT EXISTS test_submissions (
   submitted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (test_id, telegram_id)
 );
+
+ALTER TABLE test_submissions
+  ADD COLUMN IF NOT EXISTS student_id UUID REFERENCES students(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS test_submissions_student_submitted_at_idx
+  ON test_submissions (student_id, submitted_at DESC);
 
 ALTER TABLE bot_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE online_tests ENABLE ROW LEVEL SECURITY;
@@ -321,6 +362,110 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION confirm_payment_submission(
+  p_payment_id UUID,
+  p_admin_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_payment payments%ROWTYPE;
+  v_student_name TEXT;
+  v_group_name TEXT;
+BEGIN
+  SELECT * INTO v_payment
+  FROM payments
+  WHERE id = p_payment_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'PAYMENT_NOT_FOUND';
+  END IF;
+
+  IF v_payment.status = 'confirmed' THEN
+    RETURN jsonb_build_object('already_confirmed', true, 'payment', to_jsonb(v_payment));
+  END IF;
+
+  IF v_payment.status <> 'pending' THEN
+    RAISE EXCEPTION 'PAYMENT_NOT_PENDING';
+  END IF;
+
+  UPDATE payments
+  SET status = 'confirmed',
+      confirmed_by = p_admin_id,
+      confirmed_at = now()
+  WHERE id = v_payment.id
+  RETURNING * INTO v_payment;
+
+  UPDATE enrollments
+  SET current_cycle = GREATEST(COALESCE(current_cycle, 1), v_payment.cycle_number + 1),
+      lessons_attended_in_cycle = CASE
+        WHEN COALESCE(current_cycle, 1) <= v_payment.cycle_number THEN 0
+        ELSE lessons_attended_in_cycle
+      END
+  WHERE student_id = v_payment.student_id
+    AND group_id = v_payment.group_id;
+
+  SELECT full_name INTO v_student_name FROM students WHERE id = v_payment.student_id;
+  SELECT name INTO v_group_name FROM groups WHERE id = v_payment.group_id;
+
+  IF NOT EXISTS (SELECT 1 FROM transactions WHERE payment_id = v_payment.id) THEN
+    INSERT INTO transactions (
+      type, scope, category, amount, payment_method, description,
+      transaction_date, created_by, payment_id
+    )
+    VALUES (
+      'income', 'center', 'O‘quvchi to‘lovi', v_payment.amount,
+      CASE WHEN v_payment.payment_method = 'cash' THEN 'cash' ELSE 'card' END,
+      COALESCE(v_student_name, '') || ' — ' || COALESCE(v_group_name, '') ||
+        ' (' || v_payment.cycle_number || '-sikl)',
+      (v_payment.paid_at AT TIME ZONE 'Asia/Tashkent')::date, p_admin_id, v_payment.id
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'already_confirmed', false,
+    'payment', to_jsonb(v_payment),
+    'student_name', v_student_name,
+    'group_name', v_group_name
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION archive_student(
+  p_student_id UUID
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  UPDATE students
+  SET status = 'paused'
+  WHERE id = p_student_id;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  UPDATE enrollments
+  SET status = 'left'
+  WHERE student_id = p_student_id
+    AND status = 'active';
+
+  RETURN true;
+END;
+$$;
+
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO service_role;
 GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO service_role;
+REVOKE ALL ON FUNCTION confirm_quick_payment(UUID, UUID, NUMERIC, DATE, UUID) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION confirm_quick_payment(UUID, UUID, NUMERIC, DATE, UUID) TO service_role;
+REVOKE ALL ON FUNCTION confirm_payment_submission(UUID, UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION confirm_payment_submission(UUID, UUID) TO service_role;
+REVOKE ALL ON FUNCTION archive_student(UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION archive_student(UUID) TO service_role;

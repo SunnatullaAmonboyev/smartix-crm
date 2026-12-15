@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   LayoutDashboard,
   Users,
@@ -44,7 +44,6 @@ export default function App() {
   const [actualRole, setActualRole] = useState(null);
   const [role, setRole] = useState('parent');
   const [tab, setTab] = useState('dashboard');
-  const [useNewPortal, setUseNewPortal] = useState(true);
   const [statusMsg, setStatusMsg] = useState('');
 
   const [passwordInput, setPasswordInput] = useState('');
@@ -120,24 +119,16 @@ export default function App() {
             await loadLiveData(user.role);
           }
         }
-      } catch {}
+      } catch (error) {
+        setLoginError(error.message || 'Tizimga ulanib bo‘lmadi');
+      }
       setAuthChecked(true);
     }
 
     initAuth();
   }, []);
 
-  useEffect(() => {
-    if ((role === 'admin' || role === 'teacher') && selectedGroupId) {
-      if (tab === 'attendance') loadMonthlyAttendance(selectedGroupId, attMonth);
-      if (tab === 'payments') loadMonthlyPayments(selectedGroupId, payMonth);
-    }
-    if ((role === 'admin' || role === 'teacher') && tab === 'tests') {
-      loadTestsAndBoard();
-    }
-  }, [tab, selectedGroupId, attMonth, payMonth, role]);
-
-  async function loadTestsAndBoard() {
+  const loadTestsAndBoard = useCallback(async () => {
     try {
       const [tRes, lRes] = await Promise.allSettled([
         apiRequest('/tests'),
@@ -145,17 +136,12 @@ export default function App() {
       ]);
       if (tRes.status === 'fulfilled' && tRes.value?.tests) setTests(tRes.value.tests);
       if (lRes.status === 'fulfilled' && lRes.value?.leaderboard) setLeaderboard(lRes.value.leaderboard);
-    } catch {}
-  }
+    } catch (error) {
+      notify(error.message || 'Test ma’lumotlarini yuklab bo‘lmadi');
+    }
+  }, []);
 
-  async function loadMonthlyAttendance(groupId, month) {
-    try {
-      const res = await apiRequest(`/attendance/month?group_id=${groupId}&month=${month}`);
-      setAttGridData(res);
-    } catch {}
-  }
-
-  async function loadMonthlyPayments(groupId, month) {
+  const loadMonthlyPayments = useCallback(async (groupId, month) => {
     try {
       const res = await apiRequest(`/finance/monthly-payments?group_id=${groupId}&month=${month}`);
       setPayData(res);
@@ -170,8 +156,63 @@ export default function App() {
       }
       setPayEdits(initialEdits);
       setSelectedDebtors([]);
-    } catch {}
-  }
+    } catch (error) {
+      notify(error.message || 'To‘lovlarni yuklab bo‘lmadi');
+    }
+  }, [groups]);
+
+  useEffect(() => {
+    let active = true;
+    if ((role === 'admin' || role === 'teacher') && selectedGroupId) {
+      if (tab === 'attendance') {
+        apiRequest(`/attendance/month?group_id=${selectedGroupId}&month=${attMonth}`)
+          .then((result) => {
+            if (active) setAttGridData(result);
+          })
+          .catch((error) => {
+            if (active) notify(error.message || 'Davomatni yuklab bo‘lmadi');
+          });
+      }
+      if (tab === 'payments') {
+        apiRequest(`/finance/monthly-payments?group_id=${selectedGroupId}&month=${payMonth}`)
+          .then((result) => {
+            if (!active) return;
+            setPayData(result);
+            const group = groups.find((item) => item.id === selectedGroupId);
+            const defaultFee = group ? String(group.monthly_fee || 0) : '0';
+            const initialEdits = {};
+            for (const row of result.rows || []) {
+              initialEdits[row.student_id] = {
+                amount: row.amount > 0 ? String(row.amount) : defaultFee,
+                paid_date: row.paid_date || getTashkentDay(),
+              };
+            }
+            setPayEdits(initialEdits);
+            setSelectedDebtors([]);
+          })
+          .catch((error) => {
+            if (active) notify(error.message || 'To‘lovlarni yuklab bo‘lmadi');
+          });
+      }
+    }
+    if ((role === 'admin' || role === 'teacher') && tab === 'tests') {
+      Promise.allSettled([
+        apiRequest('/tests'),
+        apiRequest('/tests/monthly/leaderboard'),
+      ]).then(([testsResult, leaderboardResult]) => {
+        if (!active) return;
+        if (testsResult.status === 'fulfilled' && testsResult.value?.tests) {
+          setTests(testsResult.value.tests);
+        }
+        if (leaderboardResult.status === 'fulfilled' && leaderboardResult.value?.leaderboard) {
+          setLeaderboard(leaderboardResult.value.leaderboard);
+        }
+      });
+    }
+    return () => {
+      active = false;
+    };
+  }, [tab, selectedGroupId, attMonth, payMonth, role, groups]);
 
   async function loadLiveData(userRole) {
     try {
@@ -255,7 +296,6 @@ export default function App() {
     logout();
     setActualRole(null);
     setRole('parent');
-    setUseNewPortal(true);
   }
 
   const centerIncome = transactions.filter((t) => t.type === 'income').reduce((a, b) => a + Number(b.amount), 0);
@@ -528,15 +568,12 @@ export default function App() {
     );
   }
 
-  if (actualRole && (role === 'admin' || role === 'teacher') && useNewPortal) {
+  if (actualRole === 'admin' || actualRole === 'teacher') {
     return (
       <PortalApp
         role={actualRole}
+        initialPage={actualRole === 'admin' ? 'dashboard' : 'students'}
         onLogout={handleLogout}
-        onOpenLegacy={async () => {
-          await loadLiveData(actualRole);
-          setUseNewPortal(false);
-        }}
       />
     );
   }
@@ -560,31 +597,6 @@ export default function App() {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          {actualRole && (role === 'admin' || role === 'teacher') && !useNewPortal && (
-            <button className="btn btn-ghost btn-sm" onClick={() => setUseNewPortal(true)}>
-              Yangi portalga qaytish
-            </button>
-          )}
-          {actualRole === 'admin' && (
-            <div className="role-pills">
-              {[
-                { id: 'admin', label: 'Admin' },
-                { id: 'teacher', label: 'O‘qituvchi' },
-                { id: 'parent', label: 'Ota-ona' },
-              ].map((r) => (
-                <button
-                  key={r.id}
-                  className={`role-pill ${role === r.id ? 'active' : ''}`}
-                  onClick={() => {
-                    setRole(r.id);
-                    setTab(r.id === 'admin' || r.id === 'teacher' ? 'dashboard' : 'lms');
-                  }}
-                >
-                  {r.label}
-                </button>
-              ))}
-            </div>
-          )}
           {!inTelegram && actualRole && (
             <button className="btn btn-ghost btn-sm" onClick={handleLogout}>
               <LogOut size={14} /> Chiqish

@@ -2,6 +2,8 @@ const express = require('express');
 const supabase = require('../config/supabase');
 const { authMiddleware, requireRole } = require('../middleware/auth');
 const { logAudit } = require('../utils/audit');
+const { buildDashboardMetrics } = require('../utils/dashboardMetrics');
+const { sendPrivateMessage } = require('../utils/telegramDelivery');
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -11,28 +13,105 @@ function isValidAmount(val) {
   return Number.isFinite(num) && num > 0 && num <= 100000000;
 }
 
+function isValidDateOnly(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function getTashkentDate() {
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tashkent' }).format(new Date());
+}
+
+function getMonthDate(month) {
+  const match = /^(\d{4})-(\d{2})$/.exec(month);
+  if (!match || Number(match[1]) < 1000 || Number(match[2]) < 1 || Number(match[2]) > 12) {
+    return null;
+  }
+  return {
+    year: Number(match[1]),
+    month: Number(match[2]),
+    key: month,
+  };
+}
+
+async function fetchDashboardTransactions(startDate, endDate) {
+  const transactions = [];
+  let offset = 0;
+  const pageSize = 1000;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('transactions')
+      .select('id, payment_id, type, scope, category, amount, payment_method, description, transaction_date, created_at')
+      .gte('transaction_date', startDate)
+      .lt('transaction_date', endDate)
+      .order('transaction_date', { ascending: false })
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw error;
+
+    transactions.push(...(data || []));
+    if ((data || []).length < pageSize) return transactions;
+    offset += pageSize;
+  }
+}
+
+async function fetchDashboardPayments(startTimestamp, endTimestamp) {
+  const payments = [];
+  let offset = 0;
+  const pageSize = 1000;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('payments')
+      .select('id, amount, paid_at, confirmed_at, payment_method, cycle_number, students(full_name), groups(name)')
+      .eq('status', 'confirmed')
+      .gte('confirmed_at', startTimestamp)
+      .lt('confirmed_at', endTimestamp)
+      .order('confirmed_at', { ascending: false })
+      .order('id', { ascending: false })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw error;
+
+    payments.push(...(data || []));
+    if ((data || []).length < pageSize) return payments;
+    offset += pageSize;
+  }
+}
+
+async function teacherOwnsGroup(teacherId, groupId) {
+  const { data, error } = await supabase
+    .from('groups')
+    .select('id')
+    .eq('id', groupId)
+    .eq('teacher_id', teacherId)
+    .eq('is_active', true)
+    .maybeSingle();
+  if (error) throw error;
+  return Boolean(data);
+}
+
 // Oylik to'lovlar jadvali (O'qituvchi faqat o'z guruhini ko'radi)
 router.get('/monthly-payments', requireRole('admin', 'teacher'), async (req, res) => {
   try {
     const { group_id, month } = req.query;
     if (!group_id) return res.status(400).json({ error: 'Guruh tanlanmagan' });
 
-    if (req.user.role === 'teacher') {
-      const { data: grp } = await supabase
-        .from('groups')
-        .select('teacher_id')
-        .eq('id', group_id)
-        .maybeSingle();
-      if (!grp || grp.teacher_id !== req.user.id) {
-        return res.status(403).json({ error: 'Bu guruh sizga biriktirilmagan' });
-      }
+    if (req.user.role === 'teacher' && !(await teacherOwnsGroup(req.user.id, group_id))) {
+      return res.status(403).json({ error: 'Bu guruh sizga biriktirilmagan' });
     }
 
-    const monthStr = month || new Date().toISOString().slice(0, 7);
-    const [year, mon] = monthStr.split('-').map(Number);
-    const lastDay = new Date(year, mon, 0).getDate();
-    const startTs = `${monthStr}-01T00:00:00.000Z`;
-    const endTs = `${monthStr}-${String(lastDay).padStart(2, '0')}T23:59:59.999Z`;
+    const monthStr = month || getTashkentDate().slice(0, 7);
+    const monthMatch = /^(\d{4})-(\d{2})$/.exec(monthStr);
+    if (!monthMatch || Number(monthMatch[1]) < 1000 || Number(monthMatch[2]) < 1 || Number(monthMatch[2]) > 12) {
+      return res.status(400).json({ error: 'Oy formati YYYY-MM bo‘lishi kerak' });
+    }
+    const year = Number(monthMatch[1]);
+    const monthNumber = Number(monthMatch[2]);
+    const startTs = new Date(Date.UTC(year, monthNumber - 1, 1) - 5 * 60 * 60 * 1000).toISOString();
+    const endTs = new Date(Date.UTC(year, monthNumber, 1) - 5 * 60 * 60 * 1000).toISOString();
 
     const { data: enrolls, error: enrErr } = await supabase
       .from('enrollments')
@@ -48,13 +127,14 @@ router.get('/monthly-payments', requireRole('admin', 'teacher'), async (req, res
       .eq('group_id', group_id)
       .eq('status', 'confirmed')
       .gte('paid_at', startTs)
-      .lte('paid_at', endTs);
+      .lt('paid_at', endTs)
+      .order('paid_at', { ascending: false });
 
     if (payErr) throw payErr;
 
     const payByStudent = {};
     for (const p of monthPayments || []) {
-      payByStudent[p.student_id] = p;
+      if (!payByStudent[p.student_id]) payByStudent[p.student_id] = p;
     }
 
     let total = 0;
@@ -95,7 +175,28 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
       return res.status(400).json({ error: 'O‘quvchi, guruh va to‘g‘ri summa majburiy' });
     }
 
-    const cleanDate = paid_date || new Date().toISOString().slice(0, 10);
+    const cleanDate = paid_date || getTashkentDate();
+    if (!isValidDateOnly(cleanDate) || cleanDate > getTashkentDate()) {
+      return res.status(400).json({ error: 'To‘lov sanasi noto‘g‘ri yoki kelajakda' });
+    }
+    const { data: activeGroup, error: groupLookupError } = await supabase
+      .from('groups')
+      .select('id')
+      .eq('id', group_id)
+      .eq('is_active', true)
+      .maybeSingle();
+    if (groupLookupError) throw groupLookupError;
+    if (!activeGroup) return res.status(404).json({ error: 'Faol guruh topilmadi' });
+
+    const { data: enrollment, error: enrollmentError } = await supabase
+      .from('enrollments')
+      .select('id, current_cycle')
+      .eq('student_id', student_id)
+      .eq('group_id', group_id)
+      .eq('status', 'active')
+      .maybeSingle();
+    if (enrollmentError) throw enrollmentError;
+    if (!enrollment) return res.status(400).json({ error: 'O‘quvchi ushbu guruhda faol emas' });
 
     const { data: rpcRes, error: rpcErr } = await supabase.rpc('confirm_quick_payment', {
       p_student_id: student_id,
@@ -108,20 +209,40 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
     if (rpcErr) throw rpcErr;
 
     const bot = req.app.get('bot');
+    let notificationsAttempted = 0;
+    let notificationsSent = 0;
+    let notificationsFailed = 0;
     if (bot && auto_notify && !rpcRes?.updated) {
-      const [{ data: stu }, { data: grp }] = await Promise.all([
+      const [
+        { data: stu, error: studentError },
+        { data: grp, error: groupError },
+      ] = await Promise.all([
         supabase.from('students').select('full_name, student_contacts(telegram_chat_id)').eq('id', student_id).single(),
-        supabase.from('groups').select('name').eq('id', group_id).single(),
+        supabase.from('groups').select('name, lessons_per_cycle').eq('id', group_id).single(),
       ]);
-      const chatIds = (stu?.student_contacts || []).map((c) => c.telegram_chat_id).filter(Boolean);
-      const msg =
-        `✅ To‘lov qabul qilindi!\n` +
-        `🎓 O‘quvchi: ${stu?.full_name || ''}\n` +
-        `📚 Guruh: ${grp?.name || ''}\n` +
-        `💵 Summa: ${Number(amount).toLocaleString()} so‘m\n` +
-        `📅 Sana: ${cleanDate}`;
-      for (const chatId of chatIds) {
-        bot.telegram.sendMessage(chatId, msg).catch(() => {});
+      if (studentError || groupError) {
+        notificationsFailed += 1;
+        console.error('To‘lov xabari uchun ma’lumot olinmadi:', studentError?.message || groupError?.message);
+      } else {
+        const chatIds = (stu?.student_contacts || []).map((c) => c.telegram_chat_id).filter(Boolean);
+        const msg =
+          `🧾 To‘lov cheki — tasdiqlandi\n` +
+          `🎓 O‘quvchi: ${stu?.full_name || ''}\n` +
+          `📚 Guruh: ${grp?.name || ''}\n` +
+          `💵 Summa: ${Number(amount).toLocaleString()} so‘m\n` +
+          `📅 Sana: ${cleanDate}\n` +
+          `🔄 To‘lov sikli: ${Number(enrollment.current_cycle) || 1}\n` +
+          `📚 Yangi siklda qoldiq darslar: ${Number(grp?.lessons_per_cycle) || 13}`;
+        for (const chatId of chatIds) {
+          notificationsAttempted += 1;
+          try {
+            await sendPrivateMessage(bot, chatId, msg);
+            notificationsSent += 1;
+          } catch (notifyError) {
+            notificationsFailed += 1;
+            console.error('To‘lov xabari yuborilmadi:', notifyError.message);
+          }
+        }
       }
     }
 
@@ -133,7 +254,16 @@ router.post('/payments/quick-save', requireRole('admin'), async (req, res) => {
       details: { student_id, amount: Number(amount), paid_date: cleanDate },
     });
 
-    res.json({ ok: true, ...rpcRes });
+    res.json({
+      ok: true,
+      ...rpcRes,
+      notifications: {
+        enabled: Boolean(bot && auto_notify),
+        attempted: notificationsAttempted,
+        sent: notificationsSent,
+        failed: notificationsFailed,
+      },
+    });
   } catch (err) {
     console.error('Quick-save xatosi:', err.message);
     res.status(500).json({ error: 'To‘lovni saqlashda xatolik yuz berdi' });
@@ -147,29 +277,60 @@ router.post('/payments/request', requireRole('admin', 'teacher'), async (req, re
     if (!Array.isArray(student_ids) || student_ids.length === 0) {
       return res.status(400).json({ error: 'Kamida bitta o‘quvchini belgilang' });
     }
+    if (!group_id || student_ids.some((id) => typeof id !== 'string' || !id)) {
+      return res.status(400).json({ error: 'Guruh va to‘g‘ri o‘quvchi IDlari majburiy' });
+    }
+    const cleanStudentIds = [...new Set(student_ids)];
+    if (req.user.role === 'teacher' && !(await teacherOwnsGroup(req.user.id, group_id))) {
+      return res.status(403).json({ error: 'Bu guruh sizga biriktirilmagan' });
+    }
 
-    const { data: group } = group_id
-      ? await supabase.from('groups').select('name, monthly_fee').eq('id', group_id).maybeSingle()
-      : { data: null };
+    const { data: group, error: groupError } = await supabase
+      .from('groups')
+      .select('name, monthly_fee, is_active')
+      .eq('id', group_id)
+      .maybeSingle();
+    if (groupError) throw groupError;
+    if (!group || !group.is_active) return res.status(404).json({ error: 'Faol guruh topilmadi' });
 
-    const { data: students } = await supabase
+    const { data: enrollments, error: enrollmentError } = await supabase
+      .from('enrollments')
+      .select('student_id')
+      .eq('group_id', group_id)
+      .eq('status', 'active')
+      .in('student_id', cleanStudentIds);
+    if (enrollmentError) throw enrollmentError;
+    if ((enrollments || []).length !== cleanStudentIds.length) {
+      return res.status(400).json({ error: 'Tanlangan o‘quvchilarning barchasi ushbu guruhda faol bo‘lishi kerak' });
+    }
+
+    const { data: students, error: studentsError } = await supabase
       .from('students')
       .select('id, full_name, student_contacts(telegram_chat_id)')
-      .in('id', student_ids);
+      .in('id', cleanStudentIds);
+    if (studentsError) throw studentsError;
 
     const bot = req.app.get('bot');
+    let attempted = 0;
     let sentCount = 0;
+    let failedCount = 0;
 
     if (bot && students) {
-      const feeText = group?.monthly_fee ? `${Number(group.monthly_fee).toLocaleString()} so‘m` : 'oylik to‘lov';
+      const feeText = group.monthly_fee ? `${Number(group.monthly_fee).toLocaleString()} so‘m` : 'oylik to‘lov';
       for (const s of students) {
         const chatIds = (s.student_contacts || []).map((c) => c.telegram_chat_id).filter(Boolean);
         const msg =
           `💳 To‘lov eslatmasi:\n` +
-          `Hurmatli ota-ona! ${s.full_name} (${group?.name || 'guruh'}) uchun ${feeText} to‘lovini amalga oshirishingizni so‘raymiz.`;
+          `Hurmatli ota-ona! ${s.full_name} (${group.name}) uchun ${feeText} to‘lovini amalga oshirishingizni so‘raymiz.`;
         for (const chatId of chatIds) {
-          await bot.telegram.sendMessage(chatId, msg).catch(() => {});
-          sentCount++;
+          attempted += 1;
+          try {
+            await sendPrivateMessage(bot, chatId, msg);
+            sentCount += 1;
+          } catch (notifyError) {
+            failedCount += 1;
+            console.error('To‘lov eslatmasi yuborilmadi:', notifyError.message);
+          }
         }
       }
     }
@@ -178,10 +339,10 @@ router.post('/payments/request', requireRole('admin', 'teacher'), async (req, re
       userId: req.user.id,
       action: 'PAYMENT_REQUEST_SENT',
       entity: 'payments',
-      details: { student_ids_count: student_ids.length, sentCount },
+      details: { student_ids_count: cleanStudentIds.length, attempted, sentCount, failedCount },
     });
 
-    res.json({ sentCount });
+    res.json({ attempted, sentCount, failedCount });
   } catch (err) {
     console.error('Payment request xatosi:', err.message);
     res.status(500).json({ error: 'Eslatma yuborishda xatolik' });
@@ -192,19 +353,32 @@ router.post('/payments/request', requireRole('admin', 'teacher'), async (req, re
 router.get('/payments', async (req, res) => {
   try {
     if (req.user.role === 'admin' || req.user.role === 'teacher') {
-      const { data, error } = await supabase
+      let query = supabase
         .from('payments')
         .select('*, students(full_name, student_code), groups(name)')
         .order('created_at', { ascending: false })
         .limit(100);
+      if (req.user.role === 'teacher') {
+        const { data: groups, error: groupsError } = await supabase
+          .from('groups')
+          .select('id')
+          .eq('teacher_id', req.user.id)
+          .eq('is_active', true);
+        if (groupsError) throw groupsError;
+        const groupIds = (groups || []).map((group) => group.id);
+        if (!groupIds.length) return res.json({ payments: [] });
+        query = query.in('group_id', groupIds);
+      }
+      const { data, error } = await query;
       if (error) throw error;
       return res.json({ payments: data });
     }
 
-    const { data: contacts } = await supabase
+    const { data: contacts, error: contactsError } = await supabase
       .from('student_contacts')
       .select('student_id')
       .eq('telegram_chat_id', req.user.telegram_id);
+    if (contactsError) throw contactsError;
 
     const studentIds = (contacts || []).map((c) => c.student_id);
     if (studentIds.length === 0) return res.json({ payments: [] });
@@ -222,21 +396,49 @@ router.get('/payments', async (req, res) => {
 });
 
 // Yangi to'lov kiritish
-router.post('/payments', async (req, res) => {
+router.post('/payments', requireRole('admin', 'teacher', 'parent', 'student'), async (req, res) => {
   try {
     const { student_id, group_id, amount, payment_method = 'card', receipt_note = '' } = req.body || {};
     if (!student_id || !group_id || !isValidAmount(amount)) {
       return res.status(400).json({ error: 'O‘quvchi, guruh va to‘g‘ri summa majburiy' });
     }
+    if (!['cash', 'card', 'transfer'].includes(payment_method)) {
+      return res.status(400).json({ error: 'To‘lov usuli noto‘g‘ri' });
+    }
+    if (req.user.role === 'teacher' && !(await teacherOwnsGroup(req.user.id, group_id))) {
+      return res.status(403).json({ error: 'Bu guruh sizga biriktirilmagan' });
+    }
+    if (req.user.role === 'parent' || req.user.role === 'student') {
+      const { data: contact, error: contactError } = await supabase
+        .from('student_contacts')
+        .select('id')
+        .eq('student_id', student_id)
+        .eq('telegram_chat_id', req.user.telegram_id)
+        .limit(1)
+        .maybeSingle();
+      if (contactError) throw contactError;
+      if (!contact) return res.status(403).json({ error: 'Bu o‘quvchi uchun to‘lov kiritish huquqingiz yo‘q' });
+    }
+    const { data: activeGroup, error: groupLookupError } = await supabase
+      .from('groups')
+      .select('id')
+      .eq('id', group_id)
+      .eq('is_active', true)
+      .maybeSingle();
+    if (groupLookupError) throw groupLookupError;
+    if (!activeGroup) return res.status(404).json({ error: 'Faol guruh topilmadi' });
 
-    const { data: enrollment } = await supabase
+    const { data: enrollment, error: enrollmentError } = await supabase
       .from('enrollments')
       .select('current_cycle')
       .eq('student_id', student_id)
       .eq('group_id', group_id)
+      .eq('status', 'active')
       .maybeSingle();
+    if (enrollmentError) throw enrollmentError;
+    if (!enrollment) return res.status(400).json({ error: 'O‘quvchi ushbu guruhda faol emas' });
 
-    const cycleNumber = enrollment ? enrollment.current_cycle : 1;
+    const cycleNumber = enrollment.current_cycle || 1;
 
     const { data: payment, error } = await supabase
       .from('payments')
@@ -246,7 +448,7 @@ router.post('/payments', async (req, res) => {
           group_id,
           cycle_number: cycleNumber,
           amount: Number(amount),
-          payment_method: ['cash', 'card', 'transfer'].includes(payment_method) ? payment_method : 'card',
+          payment_method,
           status: 'pending',
           receipt_note: String(receipt_note).trim() || null,
         },
@@ -278,62 +480,75 @@ router.post('/payments', async (req, res) => {
 // To'lovni tasdiqlash
 router.post('/payments/:id/confirm', requireRole('admin'), async (req, res) => {
   try {
-    const { data: existing, error: findErr } = await supabase
-      .from('payments')
-      .select('*, students(full_name, student_contacts(telegram_chat_id)), groups(name)')
-      .eq('id', req.params.id)
-      .single();
-
-    if (findErr || !existing) return res.status(404).json({ error: 'To‘lov topilmadi' });
-    if (existing.status === 'confirmed') {
-      return res.status(400).json({ error: 'Bu to‘lov allaqachon tasdiqlangan' });
+    const { data: confirmation, error: confirmationError } = await supabase.rpc(
+      'confirm_payment_submission',
+      { p_payment_id: req.params.id, p_admin_id: req.user.id },
+    );
+    if (confirmationError) {
+      if (confirmationError.message.includes('PAYMENT_NOT_FOUND')) {
+        return res.status(404).json({ error: 'To‘lov topilmadi' });
+      }
+      if (confirmationError.message.includes('PAYMENT_NOT_PENDING')) {
+        return res.status(409).json({ error: 'Bu to‘lovni tasdiqlab bo‘lmaydi' });
+      }
+      throw confirmationError;
+    }
+    if (confirmation?.already_confirmed) {
+      return res.status(409).json({ error: 'Bu to‘lov allaqachon tasdiqlangan' });
     }
 
-    const { data: confirmed, error: updErr } = await supabase
-      .from('payments')
-      .update({
-        status: 'confirmed',
-        confirmed_by: req.user.id,
-        confirmed_at: new Date().toISOString(),
-      })
-      .eq('id', existing.id)
-      .select()
-      .single();
-
-    if (updErr) throw updErr;
-
-    await supabase
+    const payment = confirmation.payment;
+    const { data: contacts, error: contactsError } = await supabase
+      .from('student_contacts')
+      .select('telegram_chat_id')
+      .eq('student_id', payment.student_id)
+      .not('telegram_chat_id', 'is', null);
+    const { data: group, error: groupError } = await supabase
+      .from('groups')
+      .select('name, lessons_per_cycle')
+      .eq('id', payment.group_id)
+      .maybeSingle();
+    const { data: enrollment, error: enrollmentError } = await supabase
       .from('enrollments')
-      .update({
-        current_cycle: existing.cycle_number + 1,
-        lessons_attended_in_cycle: 0,
-      })
-      .eq('student_id', existing.student_id)
-      .eq('group_id', existing.group_id);
-
-    await supabase.from('transactions').insert([
-      {
-        type: 'income',
-        scope: 'center',
-        category: 'O‘quvchi to‘lovi',
-        amount: existing.amount,
-        payment_method: existing.payment_method === 'cash' ? 'cash' : 'card',
-        description: `${existing.students?.full_name || ''} — ${existing.groups?.name || ''} (${existing.cycle_number}-sikl)`,
-        created_by: req.user.id,
-      },
-    ]);
+      .select('current_cycle, lessons_attended_in_cycle')
+      .eq('student_id', payment.student_id)
+      .eq('group_id', payment.group_id)
+      .maybeSingle();
 
     const bot = req.app.get('bot');
-    if (bot && existing.students?.student_contacts) {
-      const chatIds = existing.students.student_contacts.map((c) => c.telegram_chat_id).filter(Boolean);
+    let notificationsAttempted = 0;
+    let notificationsSent = 0;
+    let notificationsFailed = 0;
+    if (contactsError || groupError || enrollmentError) {
+      notificationsFailed += 1;
+      console.error(
+        'To‘lov xabari uchun ma’lumot olinmadi:',
+        contactsError?.message || groupError?.message || enrollmentError?.message
+      );
+    } else if (bot && contacts) {
+      const chatIds = contacts.map((contact) => contact.telegram_chat_id).filter(Boolean);
+      const cycleLessons = Number(group?.lessons_per_cycle) || 13;
+      const remainingLessons = Math.max(
+        0,
+        cycleLessons - Number(enrollment?.lessons_attended_in_cycle || 0)
+      );
       const msg =
-        `✅ To‘lov tasdiqlandi!\n` +
-        `🎓 O‘quvchi: ${existing.students.full_name}\n` +
-        `📚 Guruh: ${existing.groups?.name || ''}\n` +
-        `💵 Summa: ${Number(existing.amount).toLocaleString()} so‘m\n` +
-        `🔄 Yangi ${existing.cycle_number + 1}-sikl (13 dars) boshlandi.`;
+        `🧾 To‘lov cheki — tasdiqlandi\n` +
+        `🎓 O‘quvchi: ${confirmation.student_name || ''}\n` +
+        `📚 Guruh: ${group?.name || confirmation.group_name || ''}\n` +
+        `💵 Summa: ${Number(payment.amount).toLocaleString()} so‘m\n` +
+        `🔄 To‘lov sikli: ${payment.cycle_number}\n` +
+        `📊 Joriy ${enrollment?.current_cycle || payment.cycle_number + 1}-sikl qoldig‘i: ` +
+        `${remainingLessons}/${cycleLessons} dars.`;
       for (const chatId of chatIds) {
-        bot.telegram.sendMessage(chatId, msg).catch(() => {});
+        notificationsAttempted += 1;
+        try {
+          await sendPrivateMessage(bot, chatId, msg);
+          notificationsSent += 1;
+        } catch (notifyError) {
+          notificationsFailed += 1;
+          console.error('To‘lov tasdiqlash xabari yuborilmadi:', notifyError.message);
+        }
       }
     }
 
@@ -341,22 +556,41 @@ router.post('/payments/:id/confirm', requireRole('admin'), async (req, res) => {
       userId: req.user.id,
       action: 'PAYMENT_CONFIRMED',
       entity: 'payments',
-      entityId: confirmed.id,
-      details: { amount: existing.amount, cycle: existing.cycle_number },
+      entityId: payment.id,
+      details: { amount: payment.amount, cycle: payment.cycle_number },
     });
 
-    res.json({ payment: confirmed });
+    res.json({
+      payment,
+      notifications: {
+        enabled: Boolean(bot),
+        attempted: notificationsAttempted,
+        sent: notificationsSent,
+        failed: notificationsFailed,
+      },
+    });
   } catch (err) {
     res.status(500).json({ error: 'To‘lovni tasdiqlashda xatolik' });
   }
 });
 
 // Kunlik daromad va xarajat kiritish
-router.post('/transactions', requireRole('admin', 'teacher'), async (req, res) => {
+router.post('/transactions', requireRole('admin'), async (req, res) => {
   try {
     const { type, scope = 'center', category, amount, payment_method = 'cash', description = '', transaction_date } = req.body || {};
-    if (!['income', 'expense'].includes(type) || !category || !isValidAmount(amount)) {
+    const cleanCategory = String(category || '').trim();
+    const cleanDate = transaction_date || getTashkentDate();
+    if (!['income', 'expense'].includes(type) || !cleanCategory || !isValidAmount(amount)) {
       return res.status(400).json({ error: 'Tur, kategoriya va to‘g‘ri summa majburiy' });
+    }
+    if (!['center', 'personal'].includes(scope)) {
+      return res.status(400).json({ error: 'Amaliyot turi noto‘g‘ri' });
+    }
+    if (!['cash', 'card'].includes(payment_method)) {
+      return res.status(400).json({ error: 'To‘lov usuli noto‘g‘ri' });
+    }
+    if (!isValidDateOnly(cleanDate)) {
+      return res.status(400).json({ error: 'Amaliyot sanasi noto‘g‘ri' });
     }
 
     const { data, error } = await supabase
@@ -364,12 +598,12 @@ router.post('/transactions', requireRole('admin', 'teacher'), async (req, res) =
       .insert([
         {
           type,
-          scope: ['center', 'personal'].includes(scope) ? scope : 'center',
-          category: String(category).trim(),
+          scope,
+          category: cleanCategory,
           amount: Number(amount),
-          payment_method: ['cash', 'card'].includes(payment_method) ? payment_method : 'cash',
+          payment_method,
           description: String(description).trim() || null,
-          transaction_date: transaction_date || new Date().toISOString().slice(0, 10),
+          transaction_date: cleanDate,
           created_by: req.user.id,
         },
       ])
@@ -383,7 +617,7 @@ router.post('/transactions', requireRole('admin', 'teacher'), async (req, res) =
       action: 'TRANSACTION_CREATED',
       entity: 'transactions',
       entityId: data.id,
-      details: { type, scope, category, amount: Number(amount) },
+      details: { type, scope, category: cleanCategory, amount: Number(amount) },
     });
 
     res.status(201).json({ transaction: data });
@@ -392,8 +626,79 @@ router.post('/transactions', requireRole('admin', 'teacher'), async (req, res) =
   }
 });
 
+router.get('/dashboard', requireRole('admin'), async (req, res) => {
+  try {
+    const selectedMonth = req.query.month || getTashkentDate().slice(0, 7);
+    const monthDate = typeof selectedMonth === 'string' ? getMonthDate(selectedMonth) : null;
+    if (!monthDate) {
+      return res.status(400).json({ error: 'Oy formati YYYY-MM bo‘lishi kerak' });
+    }
+
+    const monthStartDate = `${monthDate.key}-01`;
+    const monthStartTimestamp = new Date(
+      Date.UTC(monthDate.year, monthDate.month - 1, 1) - 5 * 60 * 60 * 1000,
+    ).toISOString();
+    const selectedEndDate = new Date(Date.UTC(monthDate.year, monthDate.month, 1))
+      .toISOString()
+      .slice(0, 10);
+    const selectedEndTimestamp = new Date(
+      Date.UTC(monthDate.year, monthDate.month, 1) - 5 * 60 * 60 * 1000,
+    ).toISOString();
+    const trendStartDate = new Date(Date.UTC(monthDate.year, monthDate.month - 6, 1))
+      .toISOString()
+      .slice(0, 10);
+    const trendStartTimestamp = new Date(
+      Date.UTC(monthDate.year, monthDate.month - 6, 1) - 5 * 60 * 60 * 1000,
+    ).toISOString();
+
+    const [
+      { count: newStudents, error: newStudentsError },
+      { count: activeStudents, error: activeStudentsError },
+      transactions,
+      payments,
+    ] = await Promise.all([
+      supabase
+        .from('students')
+        .select('id', { count: 'exact', head: true })
+        .gte('created_at', monthStartTimestamp)
+        .lt('created_at', selectedEndTimestamp),
+      supabase
+        .from('students')
+        .select('id', { count: 'exact', head: true })
+        .eq('status', 'active'),
+      fetchDashboardTransactions(trendStartDate, selectedEndDate),
+      fetchDashboardPayments(trendStartTimestamp, selectedEndTimestamp),
+    ]);
+
+    if (newStudentsError) throw newStudentsError;
+    if (activeStudentsError) throw activeStudentsError;
+
+    const monthKeys = Array.from({ length: 6 }, (_, index) =>
+      new Date(Date.UTC(monthDate.year, monthDate.month - 6 + index, 1))
+        .toISOString()
+        .slice(0, 7),
+    );
+    const metrics = buildDashboardMetrics({
+      transactions,
+      payments,
+      selectedMonth: monthDate.key,
+      monthKeys,
+    });
+
+    res.json({
+      month: monthDate.key,
+      newStudents: newStudents || 0,
+      activeStudents: activeStudents || 0,
+      ...metrics,
+    });
+  } catch (err) {
+    console.error('Bosh menyu statistikasi xatosi:', err.message);
+    res.status(500).json({ error: 'Bosh menyu ma’lumotlarini yuklab bo‘lmadi' });
+  }
+});
+
 // Moliyaviy xulosa va Sof foyda
-router.get('/summary', requireRole('admin', 'teacher'), async (req, res) => {
+router.get('/summary', requireRole('admin'), async (req, res) => {
   try {
     const { data: txs, error } = await supabase
       .from('transactions')

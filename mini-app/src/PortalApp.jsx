@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Archive,
   CalendarDays,
   Check,
-  ChevronLeft,
   ChevronRight,
   ClipboardList,
   CreditCard,
@@ -14,9 +14,13 @@ import {
   LogOut,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   Trash2,
+  TrendingDown,
+  TrendingUp,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { apiRequest } from './api';
@@ -30,6 +34,16 @@ const EMPTY_STUDENT = {
   group_ids: [],
   father: '',
   mother: '',
+};
+
+const EMPTY_TRANSACTION = {
+  type: 'expense',
+  scope: 'center',
+  category: '',
+  amount: '',
+  payment_method: 'cash',
+  description: '',
+  transaction_date: '',
 };
 
 const today = () =>
@@ -54,6 +68,10 @@ function getStudentGroupIds(student) {
 
 function getStudentContacts(student) {
   return student.student_contacts || [];
+}
+
+function normalizePhone(phone) {
+  return String(phone || '').replace(/\D/g, '');
 }
 
 export function PortalLogin({ value, error, loading, onChange, onSubmit }) {
@@ -106,9 +124,9 @@ export function PortalLogin({ value, error, loading, onChange, onSubmit }) {
   );
 }
 
-export default function PortalApp({ role, onLogout, onOpenLegacy }) {
+export default function PortalApp({ role, initialPage = 'students', onLogout }) {
   const isAdmin = role === 'admin';
-  const [page, setPage] = useState('students');
+  const [page, setPage] = useState(initialPage);
   const [groupTab, setGroupTab] = useState('attendance');
   const [students, setStudents] = useState([]);
   const [groups, setGroups] = useState([]);
@@ -120,6 +138,7 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [groupFilter, setGroupFilter] = useState('');
+  const [studentStatusFilter, setStudentStatusFilter] = useState('active');
   const [selectedGroupId, setSelectedGroupId] = useState('');
   const [month, setMonth] = useState(monthOf(today()));
   const [lessonDate, setLessonDate] = useState(today());
@@ -128,9 +147,16 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
   const [editingGroup, setEditingGroup] = useState(null);
   const [editingTeacher, setEditingTeacher] = useState(null);
   const [createdStudent, setCreatedStudent] = useState(null);
+  const [dashboardMonth, setDashboardMonth] = useState(monthOf(today()));
+  const [dashboardStats, setDashboardStats] = useState(null);
+  const [dashboardError, setDashboardError] = useState({ month: '', message: '' });
   const [studentForm, setStudentForm] = useState(EMPTY_STUDENT);
   const [groupForm, setGroupForm] = useState({ name: '', subject_id: '', teacher_id: '', monthly_fee: '' });
   const [teacherForm, setTeacherForm] = useState({ full_name: '', telegram_id: '', phone: '' });
+  const [transactionForm, setTransactionForm] = useState({
+    ...EMPTY_TRANSACTION,
+    transaction_date: today(),
+  });
   const [attendance, setAttendance] = useState({ daysInMonth: 31, students: [], grid: {} });
   const [attendanceDrafts, setAttendanceDrafts] = useState({});
   const [paymentRows, setPaymentRows] = useState([]);
@@ -144,65 +170,119 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
     [students, selectedGroupId],
   );
 
+  const fetchData = useCallback(async () => {
+    const requests = [
+      apiRequest('/crm/students'),
+      apiRequest('/crm/groups'),
+      apiRequest('/crm/subjects'),
+    ];
+    if (isAdmin) requests.push(apiRequest('/crm/teachers'));
+    return Promise.all(requests);
+  }, [isAdmin]);
+
+  const applyData = useCallback((responses) => {
+    const nextStudents = responses[0].students || [];
+    const nextGroups = responses[1].groups || [];
+    setError('');
+    setStudents(nextStudents);
+    setGroups(nextGroups);
+    setSubjects(responses[2].subjects || []);
+    if (isAdmin) setTeachers((responses[3].teachers || []).filter((teacher) => teacher.role === 'teacher'));
+    setSelectedGroupId((current) =>
+      nextGroups.some((group) => group.id === current) ? current : (nextGroups[0]?.id || ''),
+    );
+    setGroupForm((current) => ({
+      ...current,
+      subject_id: current.subject_id || responses[2].subjects?.[0]?.id || '',
+    }));
+  }, [isAdmin]);
+
   const loadData = useCallback(async (showLoader = false) => {
     if (showLoader) setLoading(true);
     try {
-      const requests = [
-        apiRequest('/crm/students'),
-        apiRequest('/crm/groups'),
-        apiRequest('/crm/subjects'),
-      ];
-      if (isAdmin) requests.push(apiRequest('/crm/teachers'));
-      const responses = await Promise.all(requests);
-      const nextStudents = responses[0].students || [];
-      const nextGroups = responses[1].groups || [];
-      setError('');
-      setStudents(nextStudents);
-      setGroups(nextGroups);
-      setSubjects(responses[2].subjects || []);
-      if (isAdmin) setTeachers((responses[3].teachers || []).filter((teacher) => teacher.role === 'teacher'));
-      setSelectedGroupId((current) =>
-        nextGroups.some((group) => group.id === current) ? current : (nextGroups[0]?.id || ''),
-      );
-      setGroupForm((current) => ({
-        ...current,
-        subject_id: current.subject_id || responses[2].subjects?.[0]?.id || '',
-      }));
+      applyData(await fetchData());
     } catch (requestError) {
       setError(requestError.message || 'Ma’lumotlarni yuklashda xatolik');
     } finally {
       setLoading(false);
     }
-  }, [isAdmin]);
+  }, [applyData, fetchData]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    let active = true;
+    async function loadInitialData() {
+      try {
+        const responses = await fetchData();
+        if (active) applyData(responses);
+      } catch (requestError) {
+        if (active) setError(requestError.message || 'Ma’lumotlarni yuklashda xatolik');
+      } finally {
+        if (active) setLoading(false);
+      }
+    }
+
+    loadInitialData();
+    return () => {
+      active = false;
+    };
+  }, [applyData, fetchData]);
+
+  useEffect(() => {
+    if (!isAdmin || page !== 'dashboard') return undefined;
+    let active = true;
+    async function loadDashboard() {
+      try {
+        const result = await apiRequest(`/finance/dashboard?month=${dashboardMonth}`);
+        if (active) {
+          setDashboardStats(result);
+          setDashboardError({ month: '', message: '' });
+        }
+      } catch (requestError) {
+        if (active) {
+          setDashboardError({
+            month: dashboardMonth,
+            message: requestError.message || 'Bosh menyu ma’lumotlarini yuklab bo‘lmadi',
+          });
+        }
+      }
+    }
+
+    loadDashboard();
+    return () => {
+      active = false;
+    };
+  }, [dashboardMonth, isAdmin, page]);
 
   useEffect(() => {
     if (!selectedGroupId || !['group-detail', 'reports'].includes(page)) return;
+    let active = true;
     const activeTab = page === 'reports' ? 'attendance' : groupTab;
     if (activeTab === 'attendance') {
       apiRequest(`/attendance/month?group_id=${selectedGroupId}&month=${month}`)
         .then((result) => {
+          if (!active) return;
           setAttendance(result);
           const dateStatus = result.grid?.[lessonDate] || {};
+          const dateNotes = result.notes?.[lessonDate] || {};
           setAttendanceDrafts((current) => {
             const next = { ...current };
             for (const student of result.students || []) {
               next[student.id] = {
                 status: dateStatus[student.id] || '',
-                note: '',
+                note: dateNotes[student.id] || '',
               };
             }
             return next;
           });
         })
-        .catch((requestError) => setError(requestError.message));
+        .catch((requestError) => {
+          if (active) setError(requestError.message);
+        });
     }
     if (activeTab === 'payments') {
       apiRequest(`/finance/monthly-payments?group_id=${selectedGroupId}&month=${month}`)
         .then((result) => {
+          if (!active) return;
           const rows = result.rows || [];
           setPaymentRows(rows);
           setPaymentDrafts(Object.fromEntries(rows.map((row) => [row.student_id, {
@@ -210,8 +290,13 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
             paid_date: row.paid_date || today(),
           }])));
         })
-        .catch((requestError) => setError(requestError.message));
+        .catch((requestError) => {
+          if (active) setError(requestError.message);
+        });
     }
+    return () => {
+      active = false;
+    };
   }, [page, groupTab, selectedGroupId, month, lessonDate, selectedGroup?.monthly_fee]);
 
   function showNotice(message, isError = false) {
@@ -241,8 +326,8 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
     setBusy(true);
     try {
       const contacts = [
-        studentForm.father && { relation: 'father', phone: studentForm.father },
-        studentForm.mother && { relation: 'mother', phone: studentForm.mother },
+        studentForm.father && { relation: 'father', phone: normalizePhone(studentForm.father) },
+        studentForm.mother && { relation: 'mother', phone: normalizePhone(studentForm.mother) },
       ].filter(Boolean);
       let student = editingStudent;
       if (editingStudent) {
@@ -251,6 +336,23 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
           body: JSON.stringify(studentForm),
         });
         student = response.student || editingStudent;
+        for (const contact of contacts) {
+          await apiRequest(`/crm/students/${editingStudent.id}/contacts`, {
+            method: 'POST',
+            body: JSON.stringify(contact),
+          });
+        }
+        const desiredContactPhones = new Set(contacts.map((contact) => contact.phone));
+        const previousManagedContacts = getStudentContacts(editingStudent).filter(
+          (contact) => ['father', 'mother'].includes(contact.relation),
+        );
+        for (const contact of previousManagedContacts) {
+          if (!desiredContactPhones.has(contact.phone)) {
+            await apiRequest(`/crm/students/${editingStudent.id}/contacts/${contact.id}`, {
+              method: 'DELETE',
+            });
+          }
+        }
         const previousGroupIds = getStudentGroupIds(editingStudent);
         for (const groupId of studentForm.group_ids.filter((id) => !previousGroupIds.includes(id))) {
           await apiRequest(`/crm/groups/${groupId}/students`, {
@@ -261,18 +363,12 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
         for (const groupId of previousGroupIds.filter((id) => !studentForm.group_ids.includes(id))) {
           await apiRequest(`/crm/groups/${groupId}/students/${editingStudent.id}`, { method: 'DELETE' });
         }
-        for (const contact of contacts) {
-          await apiRequest(`/crm/students/${editingStudent.id}/contacts`, {
-            method: 'POST',
-            body: JSON.stringify(contact),
-          });
-        }
       } else {
         const response = await apiRequest('/crm/students', {
           method: 'POST',
           body: JSON.stringify({
             ...studentForm,
-            group_id: studentForm.group_ids[0] || '',
+            group_ids: studentForm.group_ids,
             contacts,
           }),
         });
@@ -341,6 +437,55 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
     }
   }
 
+  function openTransactionModal(type) {
+    setTransactionForm({
+      ...EMPTY_TRANSACTION,
+      type,
+      transaction_date: today(),
+    });
+    setModal('transaction');
+  }
+
+  async function saveTransaction(event) {
+    event.preventDefault();
+    const category = transactionForm.category.trim();
+    const amount = Number(transactionForm.amount);
+    if (!category || !Number.isFinite(amount) || amount <= 0) {
+      return showNotice('Kategoriya va to‘g‘ri summani kiriting', true);
+    }
+
+    setBusy(true);
+    try {
+      await apiRequest('/finance/transactions', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...transactionForm,
+          category,
+          amount,
+          scope: 'center',
+        }),
+      });
+      setModal('');
+      setTransactionForm({ ...EMPTY_TRANSACTION, transaction_date: today() });
+      showNotice('Moliyaviy amaliyot saqlandi');
+
+      try {
+        const result = await apiRequest(`/finance/dashboard?month=${dashboardMonth}`);
+        setDashboardStats(result);
+        setDashboardError({ month: '', message: '' });
+      } catch (refreshError) {
+        setDashboardError({
+          month: dashboardMonth,
+          message: `Amaliyot saqlandi, lekin statistika yangilanmadi: ${refreshError.message}`,
+        });
+      }
+    } catch (requestError) {
+      showNotice(requestError.message || 'Moliyaviy amaliyotni saqlab bo‘lmadi', true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function deleteTeacher(teacher) {
     if (!window.confirm(`${teacher.full_name} o‘qituvchini tizimdan chiqarasizmi?`)) return;
     try {
@@ -385,7 +530,9 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
       if (notifications?.failed) {
         showNotice(`Davomat saqlandi, lekin ${notifications.failed} ta Telegram xabari yetkazilmadi.`, true);
       } else if (!notifications?.attempted) {
-        showNotice('Davomat saqlandi. Telegramga ulangan kontakt topilmadi.');
+        showNotice(notifications?.enabled === false
+          ? 'Davomat saqlandi, ammo Telegram xabarnomasi hozir ishlamayapti.'
+          : 'Davomat saqlandi. Telegramga ulangan kontakt topilmadi.');
       } else {
         showNotice('Davomat saqlandi va bog‘langan Telegram kontaktlariga yuborildi');
       }
@@ -401,7 +548,7 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
     if (!draft?.amount || Number(draft.amount) <= 0) return showNotice('To‘lov summasini tekshiring', true);
     setBusy(true);
     try {
-      await apiRequest('/finance/payments/quick-save', {
+      const paymentResult = await apiRequest('/finance/payments/quick-save', {
         method: 'POST',
         body: JSON.stringify({
           student_id: studentId,
@@ -410,13 +557,22 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
           paid_date: draft.paid_date,
         }),
       });
-      const result = await apiRequest(`/finance/monthly-payments?group_id=${selectedGroupId}&month=${month}`);
-      setPaymentRows(result.rows || []);
-      setPaymentDrafts(Object.fromEntries((result.rows || []).map((row) => [row.student_id, {
+      const monthlyResult = await apiRequest(`/finance/monthly-payments?group_id=${selectedGroupId}&month=${month}`);
+      setPaymentRows(monthlyResult.rows || []);
+      setPaymentDrafts(Object.fromEntries((monthlyResult.rows || []).map((row) => [row.student_id, {
         amount: String(row.amount || selectedGroup?.monthly_fee || ''),
         paid_date: row.paid_date || today(),
       }])));
-      showNotice('To‘lov saqlandi');
+      const notifications = paymentResult.notifications;
+      if (notifications?.failed) {
+        showNotice(`To‘lov saqlandi, lekin ${notifications.failed} ta Telegram xabari yuborilmadi.`, true);
+      } else if (notifications?.enabled === false) {
+        showNotice('To‘lov saqlandi, ammo Telegram xabarnomasi hozir ishlamayapti.');
+      } else if (!notifications?.attempted) {
+        showNotice('To‘lov saqlandi. Telegramga ulangan kontakt topilmadi.');
+      } else {
+        showNotice('To‘lov saqlandi va Telegram xabari yuborildi');
+      }
     } catch (requestError) {
       showNotice(requestError.message, true);
     } finally {
@@ -464,16 +620,22 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
     ].some((value) => String(value || '').toLowerCase().includes(query));
     const matchesGroup = !groupFilter
       || (groupFilter === '__none' ? getStudentGroupIds(student).length === 0 : getStudentGroupIds(student).includes(groupFilter));
-    return matchesSearch && matchesGroup;
+    const matchesStatus = !isAdmin
+      || studentStatusFilter === 'all'
+      || (student.status || 'active') === studentStatusFilter;
+    return matchesSearch && matchesGroup && matchesStatus;
   });
   const filteredGroups = groups.filter((group) =>
     group.name.toLowerCase().includes(search.trim().toLowerCase()),
   );
-  const unassignedStudents = students.filter((student) => !getStudentGroupIds(student).includes(selectedGroupId));
+  const unassignedStudents = students.filter(
+    (student) => student.status === 'active' && !getStudentGroupIds(student).includes(selectedGroupId),
+  );
   const days = Array.from({ length: attendance.daysInMonth || 31 }, (_, index) => index + 1);
   const activeAttendanceStudents = attendance.students || groupStudents;
 
   const navigation = [
+    ...(isAdmin ? [{ id: 'dashboard', label: 'Bosh menyu', icon: LayoutDashboard }] : []),
     { id: 'students', label: 'O‘quvchilar', icon: Users },
     { id: 'groups', label: 'Guruhlar', icon: Folder },
     { id: 'reports', label: 'Hisobotlar', icon: CalendarDays },
@@ -503,11 +665,6 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
           ))}
         </nav>
         <div className="portal-sidebar-bottom">
-          {onOpenLegacy && (
-            <button className="portal-nav-item portal-legacy-link" onClick={onOpenLegacy}>
-              <LayoutDashboard size={18} /><span>Moliya, testlar, LMS</span>
-            </button>
-          )}
           <div className="portal-user-card">
             <span className="portal-avatar">{role === 'admin' ? 'A' : 'O‘'}</span>
             <span><strong>{role === 'admin' ? 'Administrator' : 'O‘qituvchi'}</strong><small>{role === 'admin' ? 'Boshqaruv' : 'O‘qituvchi kabineti'}</small></span>
@@ -515,6 +672,14 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
           </div>
         </div>
       </aside>
+
+      {mobileMenuOpen && (
+        <button
+          className="portal-mobile-backdrop"
+          aria-label="Menyuni yopish"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
 
       <main className="portal-main">
         <header className="portal-header">
@@ -549,11 +714,17 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
                       <option value="__none">Guruhsiz</option>
                       {groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}
                     </select>
+                    {isAdmin && <select className="portal-select portal-group-filter" value={studentStatusFilter} onChange={(event) => setStudentStatusFilter(event.target.value)} aria-label="O‘quvchi holati">
+                      <option value="active">Faol o‘quvchilar</option>
+                      <option value="paused">Arxivlanganlar</option>
+                      <option value="graduated">Bitirganlar</option>
+                      <option value="all">Barchasi</option>
+                    </select>}
                   </PageToolbar>
                   <div className="portal-table-card">
                     <div className="portal-table-scroll">
                       <table className="portal-table">
-                        <thead><tr><th>№</th><th>Ism-familiya</th><th>Aloqa</th><th>Tug‘ilgan sana</th><th>Guruh</th><th>Izoh</th><th className="portal-actions-heading">Amallar</th></tr></thead>
+                        <thead><tr><th>№</th><th>Ism-familiya</th><th>Aloqa</th><th>Tug‘ilgan sana</th><th>Guruh</th><th>Holati</th><th>Izoh</th><th className="portal-actions-heading">Amallar</th></tr></thead>
                         <tbody>
                           {filteredStudents.map((student, index) => (
                             <tr key={student.id}>
@@ -562,27 +733,48 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
                               <td>{student.phone || getStudentContacts(student)[0]?.phone || '—'}</td>
                               <td>{student.birth_date ? formatDate(student.birth_date) : '—'}</td>
                               <td>{getStudentGroupIds(student).map((id) => groups.find((group) => group.id === id)?.name).filter(Boolean).join(', ') || '—'}</td>
+                              <td><span className={`portal-status-badge portal-student-${student.status || 'active'}`}>{student.status === 'paused' ? 'Arxivlangan' : student.status === 'graduated' ? 'Bitirgan' : 'Faol'}</span></td>
                               <td className="portal-notes-cell">{student.notes || '—'}</td>
                               <td className="portal-actions-cell">
                                 <button className="portal-icon-button portal-edit-button" aria-label="Tahrirlash" onClick={() => openStudentModal(student)}><Pencil size={16} /></button>
-                                {isAdmin && <button className="portal-icon-button portal-delete-button" aria-label="O‘chirish" onClick={async () => {
-                                  if (!window.confirm(`${student.full_name} o‘quvchini o‘chirasizmi?`)) return;
+                                {isAdmin && student.status === 'active' && <button className="portal-icon-button portal-delete-button" aria-label="Arxivlash" onClick={async () => {
+                                  if (!window.confirm(`${student.full_name} o‘quvchini arxivlaysizmi? Ma’lumotlari va tarixiy yozuvlari saqlanadi.`)) return;
                                   try {
                                     await apiRequest(`/crm/students/${student.id}`, { method: 'DELETE' });
                                     await loadData();
-                                    showNotice('O‘quvchi o‘chirildi');
+                                    showNotice('O‘quvchi arxivlandi; tarixiy ma’lumotlari saqlandi');
                                   } catch (requestError) { showNotice(requestError.message, true); }
-                                }}><Trash2 size={16} /></button>}
+                                }}><Archive size={16} /></button>}
+                                {isAdmin && student.status !== 'active' && <button className="portal-icon-button portal-edit-button" aria-label="Faollashtirish" title="Faollashtirish" onClick={async () => {
+                                  try {
+                                    await apiRequest(`/crm/students/${student.id}`, {
+                                      method: 'PUT',
+                                      body: JSON.stringify({ status: 'active' }),
+                                    });
+                                    await loadData();
+                                    showNotice('O‘quvchi faollashtirildi; kerakli guruhlarga qayta qo‘shing');
+                                  } catch (requestError) { showNotice(requestError.message, true); }
+                                }}><RotateCcw size={16} /></button>}
                               </td>
                             </tr>
                           ))}
-                          {!filteredStudents.length && <EmptyTable colSpan={7} title="O‘quvchilar topilmadi" description={search || groupFilter ? 'Qidiruv yoki filtrni o‘zgartirib ko‘ring.' : 'Birinchi o‘quvchini qo‘shishdan boshlang.'} />}
+                          {!filteredStudents.length && <EmptyTable colSpan={8} title="O‘quvchilar topilmadi" description={search || groupFilter || studentStatusFilter !== 'active' ? 'Qidiruv yoki filtrni o‘zgartirib ko‘ring.' : 'Birinchi o‘quvchini qo‘shishdan boshlang.'} />}
                         </tbody>
                       </table>
                     </div>
-                    <div className="portal-table-footer"><span>{filteredStudents.length} ta o‘quvchi</span><span className="portal-pagination"><button disabled><ChevronLeft size={16} /> Oldingi</button><b>1</b><button disabled>Keyingi <ChevronRight size={16} /></button></span></div>
+                    <div className="portal-table-footer"><span>{filteredStudents.length} ta o‘quvchi</span></div>
                   </div>
                 </>
+              )}
+
+              {page === 'dashboard' && isAdmin && (
+                <DashboardPage
+                  month={dashboardMonth}
+                  onMonthChange={setDashboardMonth}
+                  stats={dashboardStats?.month === dashboardMonth ? dashboardStats : null}
+                  error={dashboardError.month === dashboardMonth ? dashboardError.message : ''}
+                  onAddTransaction={openTransactionModal}
+                />
               )}
 
               {page === 'groups' && (
@@ -639,7 +831,7 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
                                 {activeAttendanceStudents.map((student, index) => {
                                   const draft = attendanceDrafts[student.id] || {};
                                   return <tr key={student.id}>
-                                    <td>{index + 1}</td><td><strong>{student.full_name}</strong><small>ID: {student.student_code}</small></td>
+                                    <td>{index + 1}</td><td><strong>{student.full_name}</strong><small>ID: {student.student_code} · Sikl: {student.attended_cycle || 0}/{selectedGroup.lessons_per_cycle || 13}</small></td>
                                     <td>{student.phone || students.find((item) => item.id === student.id)?.phone || '—'}</td>
                                     <td><select className="portal-select portal-status-select" value={draft.status || ''} onChange={(event) => setAttendanceDrafts((current) => ({ ...current, [student.id]: { ...current[student.id], status: event.target.value } }))}><option value="">Belgilanmagan</option><option value="keldi">Keldi</option><option value="kelmadi">Kelmadi</option><option value="sababli">Sababli</option></select></td>
                                     <td><input className="portal-input portal-note-input" placeholder="Izoh (ixtiyoriy)" value={draft.note || ''} onChange={(event) => setAttendanceDrafts((current) => ({ ...current, [student.id]: { ...current[student.id], note: event.target.value } }))} /></td>
@@ -677,7 +869,7 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
 
               {page === 'reports' && (
                 <>
-                  <PageToolbar search="" onSearch={() => {}} placeholder="" hideSearch>
+                  <PageToolbar hideSearch>
                     <select className="portal-select" value={selectedGroupId} onChange={(event) => setSelectedGroupId(event.target.value)}><option value="">Guruhni tanlang</option>{groups.map((group) => <option key={group.id} value={group.id}>{group.name}</option>)}</select>
                     <label className="portal-date-control"><CalendarDays size={16} /><input type="month" value={month} onChange={(event) => setMonth(event.target.value)} /></label>
                   </PageToolbar>
@@ -744,13 +936,27 @@ export default function PortalApp({ role, onLogout, onOpenLegacy }) {
         <ModalActions onCancel={() => setModal('')} busy={busy} submitLabel={editingTeacher ? 'Saqlash' : 'O‘qituvchi qo‘shish'} />
       </form></Modal>}
 
+      {modal === 'transaction' && <Modal
+        title={transactionForm.type === 'income' ? 'Tushum qo‘shish' : 'Xarajat qo‘shish'}
+        onClose={() => setModal('')}
+      ><form className="portal-form" onSubmit={saveTransaction}>
+        <div className="portal-form-grid">
+          <Field label="Kategoriya" required><input className="portal-input" value={transactionForm.category} onChange={(event) => setTransactionForm({ ...transactionForm, category: event.target.value })} placeholder={transactionForm.type === 'income' ? 'Masalan, boshqa tushum' : 'Masalan, ijara'} required /></Field>
+          <Field label="Summa (so‘m)" required><input className="portal-input" type="number" min="0.01" step="0.01" value={transactionForm.amount} onChange={(event) => setTransactionForm({ ...transactionForm, amount: event.target.value })} required /></Field>
+          <Field label="Sana" required><input className="portal-input" type="date" value={transactionForm.transaction_date} onChange={(event) => setTransactionForm({ ...transactionForm, transaction_date: event.target.value })} required /></Field>
+          <Field label="To‘lov usuli"><select className="portal-select portal-input" value={transactionForm.payment_method} onChange={(event) => setTransactionForm({ ...transactionForm, payment_method: event.target.value })}><option value="cash">Naqd</option><option value="card">Karta / o‘tkazma</option></select></Field>
+          <Field label="Izoh" wide><textarea className="portal-input portal-textarea" value={transactionForm.description} onChange={(event) => setTransactionForm({ ...transactionForm, description: event.target.value })} placeholder="Qo‘shimcha izoh (ixtiyoriy)" /></Field>
+        </div>
+        <ModalActions onCancel={() => setModal('')} busy={busy} submitLabel="Saqlash" />
+      </form></Modal>}
+
       {modal === 'existing' && <Modal title="Mavjud o‘quvchilarni qo‘shish" onClose={() => setModal('')}><form className="portal-form" onSubmit={addExistingStudents}>
         <p className="portal-modal-description">Guruhga qo‘shmoqchi bo‘lgan o‘quvchilarni tanlang.</p>
         <div className="portal-existing-list">{unassignedStudents.map((student) => <label key={student.id} className="portal-check-row"><input type="checkbox" checked={existingStudentIds.includes(student.id)} onChange={(event) => setExistingStudentIds((current) => event.target.checked ? [...current, student.id] : current.filter((id) => id !== student.id))} /><span><strong>{student.full_name}</strong><small>ID: {student.student_code}</small></span></label>)}{!unassignedStudents.length && <p className="portal-muted">Qo‘shish mumkin bo‘lgan o‘quvchi yo‘q.</p>}</div>
         <ModalActions onCancel={() => setModal('')} busy={busy} submitLabel="Tanlanganlarni qo‘shish" />
       </form></Modal>}
 
-      {modal === 'created' && createdStudent && <Modal title="Talaba yaratildi" onClose={() => setModal('')}><div className="portal-created"><span className="portal-created-check"><Check size={24} /></span><p>O‘quvchi muvaffaqiyatli yaratildi.</p><strong>{createdStudent.full_name}</strong><span>O‘quvchi kodi</span><b>{createdStudent.student_code}</b><button className="portal-button portal-button-primary" onClick={() => setModal('')}>Yopish</button></div></Modal>}
+      {modal === 'created' && createdStudent && <Modal title="O‘quvchi yaratildi" onClose={() => setModal('')}><div className="portal-created"><span className="portal-created-check"><Check size={24} /></span><p>O‘quvchi muvaffaqiyatli yaratildi.</p><strong>{createdStudent.full_name}</strong><span>O‘quvchi kodi</span><b>{createdStudent.student_code}</b><button className="portal-button portal-button-primary" onClick={() => setModal('')}>Yopish</button></div></Modal>}
     </div>
   );
 }
@@ -762,7 +968,7 @@ function UserPlusIcon() {
 function PageToolbar({ children, search, onSearch, placeholder, action, hideSearch = false }) {
   return <div className="portal-toolbar">
     <div className="portal-toolbar-filters">
-      {!hideSearch && <label className="portal-search"><Search size={17} /><input value={search} onChange={(event) => onSearch(event.target.value)} placeholder={placeholder} /></label>}
+      {!hideSearch && <label className="portal-search"><Search size={17} /><input value={search} onChange={(event) => onSearch?.(event.target.value)} placeholder={placeholder} /></label>}
       {children}
     </div>
     {action}
@@ -782,9 +988,132 @@ function Field({ label, required, wide, children }) {
 }
 
 function Modal({ title, onClose, children }) {
-  return <div className="portal-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="portal-modal" role="dialog" aria-modal="true" aria-label={title}><header className="portal-modal-header"><h2>{title}</h2><button className="portal-icon-button" aria-label="Yopish" onClick={onClose}><X size={19} /></button></header>{children}</section></div>;
+  useEffect(() => {
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') onClose();
+    }
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
+  return <div className="portal-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="portal-modal" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1}><header className="portal-modal-header"><h2>{title}</h2><button type="button" className="portal-icon-button" aria-label="Yopish" onClick={onClose}><X size={19} /></button></header>{children}</section></div>;
 }
 
 function ModalActions({ onCancel, busy, submitLabel }) {
   return <div className="portal-modal-actions"><button type="button" className="portal-button portal-button-outline" onClick={onCancel}>Bekor qilish</button><button type="submit" className="portal-button portal-button-primary" disabled={busy}>{busy ? 'Saqlanmoqda…' : submitLabel}</button></div>;
+}
+
+function dashboardMonthLabel(month) {
+  const [year, monthNumber] = month.split('-').map(Number);
+  return new Date(Date.UTC(year, monthNumber - 1, 1)).toLocaleDateString('uz-UZ', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+function DashboardPage({ month, onMonthChange, stats, error, onAddTransaction }) {
+  const maxAmount = Math.max(
+    1,
+    ...(stats?.monthlyTrend || []).flatMap((item) => [item.income, item.expenses]),
+  );
+  const monthlyTrend = stats?.monthlyTrend || [];
+
+  return (
+    <div className="portal-dashboard">
+      <div className="portal-dashboard-heading">
+        <div>
+          <h1>Bosh menyu</h1>
+          <p>Markazning oylik moliyaviy ko‘rsatkichlari va so‘nggi amaliyotlari.</p>
+          {stats && <span className="portal-dashboard-active-count">Faol o‘quvchilar: <strong>{money(stats.activeStudents)}</strong></span>}
+        </div>
+        <div className="portal-dashboard-controls">
+          <label className="portal-date-control" aria-label="Hisobot oyi">
+            <CalendarDays size={16} />
+            <input type="month" value={month} onChange={(event) => {
+              if (event.target.value) onMonthChange(event.target.value);
+            }} />
+          </label>
+          <button type="button" className="portal-button portal-button-outline" onClick={() => onAddTransaction('expense')}><Plus size={16} /> Xarajat qo‘shish</button>
+          <button type="button" className="portal-button portal-button-primary" onClick={() => onAddTransaction('income')}><Plus size={16} /> Tushum qo‘shish</button>
+        </div>
+      </div>
+
+      {error ? (
+        <div className="portal-inline-error" role="alert">{error}</div>
+      ) : !stats ? (
+        <div className="portal-dashboard-loading"><span className="portal-spinner" /> Statistika yuklanmoqda…</div>
+      ) : (
+        <>
+          <section className="portal-dashboard-kpis" aria-label={`${dashboardMonthLabel(month)} asosiy ko‘rsatkichlari`}>
+            <KpiCard icon={Users} tone="violet" label="Yangi o‘quvchilar (bu oy)" value={money(stats.newStudents)} suffix="nafar" />
+            <KpiCard icon={TrendingUp} tone="green" label="Jami tushum" value={money(stats.income)} suffix="so‘m" />
+            <KpiCard icon={TrendingDown} tone="red" label="Jami xarajat" value={money(stats.expenses)} suffix="so‘m" />
+            <KpiCard icon={Wallet} tone="blue" label="Sof foyda" value={money(stats.netProfit)} suffix="so‘m" />
+          </section>
+
+          <div className="portal-dashboard-panels">
+            <section className="portal-dashboard-panel">
+              <header className="portal-dashboard-panel-header">
+                <div><h2>Oylik dinamika</h2><p>Tushum va xarajatlar taqqoslanishi</p></div>
+              </header>
+              <div className="portal-dashboard-legend"><span><i className="portal-dashboard-legend-income" /> Tushum</span><span><i className="portal-dashboard-legend-expense" /> Xarajat</span></div>
+              <div className="portal-dashboard-chart">
+                {monthlyTrend.map((item) => (
+                  <div className="portal-dashboard-month" key={item.month}>
+                    <strong>{dashboardMonthLabel(item.month).split(' ')[0]}</strong>
+                    <div className="portal-dashboard-month-bars">
+                      <div className="portal-dashboard-bar-row" aria-label={`Tushum: ${money(item.income)} so‘m`}>
+                      <span className="portal-dashboard-bar-track"><i className="portal-dashboard-bar-income" style={{ width: `${(item.income / maxAmount) * 100}%` }} /></span>
+                        <small>{money(item.income)}</small>
+                      </div>
+                      <div className="portal-dashboard-bar-row" aria-label={`Xarajat: ${money(item.expenses)} so‘m`}>
+                      <span className="portal-dashboard-bar-track"><i className="portal-dashboard-bar-expense" style={{ width: `${(item.expenses / maxAmount) * 100}%` }} /></span>
+                        <small>{money(item.expenses)}</small>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            <section className="portal-dashboard-panel">
+              <header className="portal-dashboard-panel-header">
+                <div><h2>So‘nggi tushum va xarajatlar</h2><p>{dashboardMonthLabel(month)} · so‘nggi 10 ta amaliyot</p></div>
+              </header>
+              <div className="portal-table-scroll">
+                <table className="portal-table portal-dashboard-table">
+                  <thead><tr><th>Turi</th><th>Kategoriya</th><th>Izoh</th><th>Summa</th><th>Sana</th></tr></thead>
+                  <tbody>
+                    {stats.recentTransactions.map((transaction) => (
+                      <tr key={transaction.id}>
+                        <td><span className={`portal-status-badge ${transaction.type === 'income' ? 'portal-dashboard-income-badge' : 'portal-dashboard-expense-badge'}`}>{transaction.type === 'income' ? 'Tushum' : 'Xarajat'}</span></td>
+                        <td>{transaction.category}</td>
+                        <td className="portal-dashboard-description">{transaction.description || '—'}</td>
+                        <td className="portal-dashboard-amount">{money(transaction.amount)} so‘m</td>
+                        <td>{formatDate(transaction.transaction_date)}</td>
+                      </tr>
+                    ))}
+                    {!stats.recentTransactions.length && <EmptyTable colSpan={5} title="Amaliyotlar yo‘q" description="Tanlangan oyda tushum yoki xarajat qayd etilmagan." />}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function KpiCard({ icon: Icon, tone, label, value, suffix }) {
+  return (
+    <article className={`portal-dashboard-kpi portal-dashboard-kpi-${tone}`}>
+      <span className="portal-dashboard-kpi-icon"><Icon size={19} /></span>
+      <span className="portal-dashboard-kpi-label">{label}</span>
+      <strong className="portal-dashboard-kpi-value">{value}</strong>
+      <span className="portal-dashboard-kpi-suffix">{suffix}</span>
+    </article>
+  );
 }

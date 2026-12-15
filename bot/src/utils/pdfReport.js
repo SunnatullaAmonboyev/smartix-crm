@@ -424,7 +424,7 @@ function generateTestReportPdf(test, rawSubmissions = []) {
           .font('Helvetica')
           .fontSize(8)
           .text(
-            `@SMARTIX_CENTER | Test #${testCode} | Tuzildi: ${reportDate}`,
+            `SMARTIX CRM | Test #${testCode} | Tuzildi: ${reportDate}`,
             leftX,
             803,
             { lineBreak: false }

@@ -4,6 +4,15 @@ const API_BASE = (
   || 'https://smartix-crm.onrender.com/api'
 ).replace(/\/$/, '');
 
+export class ApiError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 function getInitData() {
   return window.Telegram?.WebApp?.initData || '';
 }
@@ -26,16 +35,27 @@ export async function apiRequest(path, options = {}) {
       ...options,
       headers,
     });
-  } catch {
-    throw new Error(`Serverga ulanib bo‘lmadi (${API_BASE}). Internet, API manzili va server holatini tekshiring.`);
+  } catch (error) {
+    const reason = error instanceof Error ? ` ${error.message}` : '';
+    throw new Error(`Serverga ulanib bo‘lmadi (${API_BASE}). Internet, API manzili va server holatini tekshiring.${reason}`);
   }
 
-  const data = await res.json().catch(() => ({}));
+  const responseText = await res.text();
+  let data = {};
+  if (responseText) {
+    try {
+      const parsed = JSON.parse(responseText);
+      data = parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      throw new Error('Serverdan JSON bo‘lmagan javob keldi. API server holatini tekshiring.');
+    }
+  }
+
   if (!res.ok) {
     if (res.status === 401 && data.code === 'SESSION_EXPIRED') {
       localStorage.removeItem('smartix_session_token');
     }
-    throw new Error(data.error || 'Server bilan bog‘lanishda xatolik');
+    throw new ApiError(data.error || 'Server bilan bog‘lanishda xatolik', res.status, data.code);
   }
   return data;
 }
@@ -72,9 +92,12 @@ export async function restoreSession() {
   try {
     const res = await apiRequest('/auth/me');
     return res.user;
-  } catch {
-    localStorage.removeItem('smartix_session_token');
-    return null;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      localStorage.removeItem('smartix_session_token');
+      return null;
+    }
+    throw error;
   }
 }
 

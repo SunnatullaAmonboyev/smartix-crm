@@ -2,6 +2,7 @@ const express = require('express');
 const supabase = require('../config/supabase');
 const { authMiddleware, requireRole } = require('../middleware/auth');
 const { logAudit } = require('../utils/audit');
+const { sendPrivateMessage } = require('../utils/telegramDelivery');
 
 const router = express.Router();
 router.use(authMiddleware);
@@ -18,11 +19,13 @@ function getTashkentNow() {
 
 async function ensureTeacherOwnsGroup(req, groupId) {
   if (req.user.role !== 'teacher') return true;
-  const { data: grp } = await supabase
+  const { data: grp, error } = await supabase
     .from('groups')
     .select('teacher_id')
     .eq('id', groupId)
+    .eq('is_active', true)
     .maybeSingle();
+  if (error) throw error;
   return grp && grp.teacher_id === req.user.id;
 }
 
@@ -39,7 +42,11 @@ router.get('/month', requireRole('admin', 'teacher'), async (req, res) => {
     const tNow = getTashkentNow();
     const defaultMonth = `${tNow.getFullYear()}-${String(tNow.getMonth() + 1).padStart(2, '0')}`;
     const monthStr = month || defaultMonth;
-    const [year, mon] = monthStr.split('-').map(Number);
+    const monthMatch = /^(\d{4})-(\d{2})$/.exec(monthStr);
+    if (!monthMatch || Number(monthMatch[2]) < 1 || Number(monthMatch[2]) > 12) {
+      return res.status(400).json({ error: 'Oy formati YYYY-MM bo‘lishi kerak' });
+    }
+    const [year, mon] = monthMatch.slice(1).map(Number);
     const lastDay = new Date(year, mon, 0).getDate();
     const startDate = `${monthStr}-01`;
     const endDate = `${monthStr}-${String(lastDay).padStart(2, '0')}`;
@@ -54,7 +61,7 @@ router.get('/month', requireRole('admin', 'teacher'), async (req, res) => {
 
     const { data: lessons, error: lesErr } = await supabase
       .from('lessons')
-      .select('id, lesson_date, attendance(student_id, status)')
+      .select('id, lesson_date, attendance(student_id, status, note)')
       .eq('group_id', group_id)
       .gte('lesson_date', startDate)
       .lte('lesson_date', endDate);
@@ -62,10 +69,13 @@ router.get('/month', requireRole('admin', 'teacher'), async (req, res) => {
     if (lesErr) throw lesErr;
 
     const grid = {};
+    const notes = {};
     for (const l of lessons || []) {
       grid[l.lesson_date] = {};
+      notes[l.lesson_date] = {};
       for (const a of l.attendance || []) {
         grid[l.lesson_date][a.student_id] = a.status;
+        notes[l.lesson_date][a.student_id] = a.note || '';
       }
     }
 
@@ -79,7 +89,7 @@ router.get('/month', requireRole('admin', 'teacher'), async (req, res) => {
       }))
       .sort((a, b) => a.full_name.localeCompare(b.full_name));
 
-    res.json({ month: monthStr, daysInMonth: lastDay, students, grid });
+    res.json({ month: monthStr, daysInMonth: lastDay, students, grid, notes });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -88,7 +98,7 @@ router.get('/month', requireRole('admin', 'teacher'), async (req, res) => {
 // Guruhda dars va davomat belgilash (Keldi / Kelmadi / Sababli + To'lov holati/motivatsiya)
 router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
   try {
-    const { group_id, lesson_date, topic = '', records = [], send_notify = true } = req.body || {};
+    const { group_id, lesson_date, topic = '', records = [] } = req.body || {};
     if (!group_id || !Array.isArray(records) || records.length === 0) {
       return res.status(400).json({ error: 'Guruh va davomat ro‘yxati majburiy' });
     }
@@ -133,12 +143,13 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
     const monthIdx = Number(dateStr.slice(5, 7)) - 1;
     const monthName = UZ_MONTHS[monthIdx] || 'Joriy';
 
-    const { data: group } = await supabase
+    const { data: group, error: groupError } = await supabase
       .from('groups')
       .select('id, name, monthly_fee, lessons_per_cycle')
       .eq('id', group_id)
-      .single();
+      .maybeSingle();
 
+    if (groupError) throw groupError;
     if (!group) return res.status(404).json({ error: 'Guruh topilmadi' });
 
     const { data: lesson, error: lessonErr } = await supabase
@@ -168,12 +179,13 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
     for (const rec of cleanRecords) {
       const { student_id, status, note = null } = rec;
 
-      const { data: prevAtt } = await supabase
+      const { data: prevAtt, error: prevAttError } = await supabase
         .from('attendance')
         .select('status')
         .eq('lesson_id', lesson.id)
         .eq('student_id', student_id)
         .maybeSingle();
+      if (prevAttError) throw prevAttError;
 
       const { data: savedAtt, error: attErr } = await supabase
         .from('attendance')
@@ -199,24 +211,29 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
       if (prevAtt?.status !== 'keldi' && status === 'keldi') delta = 1;
       if (prevAtt?.status === 'keldi' && status !== 'keldi') delta = -1;
 
-      const { data: enrollment } = await supabase
+      const { data: enrollment, error: enrollmentReadError } = await supabase
         .from('enrollments')
-        .select('*')
+        .select('id, lessons_attended_in_cycle')
         .eq('student_id', student_id)
         .eq('group_id', group_id)
         .maybeSingle();
+      if (enrollmentReadError) throw enrollmentReadError;
 
       let newCount = enrollment ? enrollment.lessons_attended_in_cycle : 0;
       if (enrollment && delta !== 0) {
         newCount = Math.max(0, enrollment.lessons_attended_in_cycle + delta);
-        await supabase
+        const { error: enrollmentUpdateError } = await supabase
           .from('enrollments')
           .update({ lessons_attended_in_cycle: newCount })
           .eq('id', enrollment.id);
+        if (enrollmentUpdateError) throw enrollmentUpdateError;
       }
 
-      if (bot && send_notify) {
-        const [{ data: student }, { data: paidThisMonth }] = await Promise.all([
+      if (bot) {
+        const [
+          { data: student, error: studentError },
+          { data: paidThisMonth, error: paymentError },
+        ] = await Promise.all([
           supabase
             .from('students')
             .select('full_name, student_contacts(telegram_chat_id)')
@@ -232,6 +249,8 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
             .limit(1)
             .maybeSingle(),
         ]);
+        if (studentError) throw studentError;
+        if (paymentError) throw paymentError;
 
         const chatIds = (student?.student_contacts || [])
           .map((c) => c.telegram_chat_id)
@@ -244,7 +263,7 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
             `📚 ${group.name} (${dateStr})\n` +
             `🎓 O‘quvchi: ${student.full_name}\n` +
             `📌 Holat: ${statusLabel}\n` +
-            `📊 Sikl: ${newCount} / ${group.lessons_per_cycle} dars`;
+            `📊 Sikl: ${newCount} / ${group.lessons_per_cycle || 13} dars`;
 
           if (paidThisMonth) {
             msg += `\n\n🌟 ${monthName} oyi to‘lovini vaqtida amalga oshirganingiz uchun rahmat! Farzandingizning bilimi doimo yuksalaversin!`;
@@ -256,7 +275,7 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
           for (const chatId of chatIds) {
             notificationsAttempted += 1;
             try {
-              await bot.telegram.sendMessage(chatId, msg);
+              await sendPrivateMessage(bot, chatId, msg);
               notificationsSent += 1;
             } catch (notifyError) {
               notificationsFailed += 1;
@@ -279,6 +298,7 @@ router.post('/mark', requireRole('admin', 'teacher'), async (req, res) => {
       lesson,
       attendance: results,
       notifications: {
+        enabled: Boolean(bot),
         attempted: notificationsAttempted,
         sent: notificationsSent,
         failed: notificationsFailed,
