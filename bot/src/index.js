@@ -42,9 +42,37 @@ app.listen(PORT, () => {
   console.log(`✅ Backend API ${PORT}-portda ishga tushdi`);
 });
 
-bot.launch().then(() => {
-  console.log('✅ Telegram Bot ishga tushdi!');
-});
+function isTelegramConflict(error) {
+  const errorCode = Number(error?.response?.error_code ?? error?.code);
+  const description = String(error?.response?.description || error?.description || error?.message || '');
+  return errorCode === 409 || /409\s+Conflict|Conflict:.*getUpdates/i.test(description);
+}
+
+function wait(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function launchBot() {
+  while (true) {
+    try {
+      await bot.telegram.deleteWebhook({ drop_pending_updates: true });
+      await bot.launch({ dropPendingUpdates: true });
+      console.log('✅ Telegram Bot ishga tushdi!');
+      return;
+    } catch (error) {
+      if (isTelegramConflict(error)) {
+        console.error('Telegram polling 409 Conflict oldi; 5 soniyadan keyin qayta uriniladi.');
+        await wait(5000);
+        continue;
+      }
+
+      console.error('Telegram Bot ishga tushmadi; Backend API ishlashda davom etadi:', error.message);
+      return;
+    }
+  }
+}
+
+void launchBot();
 
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
