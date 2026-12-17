@@ -32,6 +32,10 @@ function parseCorrectOption(value) {
   return Number(text) - 1;
 }
 
+function getLargestPhotoFileId(photos) {
+  return photos?.[photos.length - 1]?.file_id || null;
+}
+
 function buildQuizShareMessage(groupLink) {
   return `${groupLink}\nTopa oldingizmi? Guruhlarga yuboring, ular ham topa olarmikan!`;
 }
@@ -47,6 +51,7 @@ function buildDailyLeaderboardMessage(date, entries) {
 module.exports = {
   buildDailyLeaderboardMessage,
   buildQuizShareMessage,
+  getLargestPhotoFileId,
   getTashkentDate,
   isQuizSendTime,
   isWithinQuizHours,

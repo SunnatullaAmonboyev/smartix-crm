@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const {
   buildDailyLeaderboardMessage,
   buildQuizShareMessage,
+  getLargestPhotoFileId,
   getTashkentDate,
   isQuizSendTime,
   isWithinQuizHours,
@@ -26,6 +27,14 @@ test('correct quiz choice is converted from admin 1-based input to Telegram opti
   assert.equal(parseCorrectOption('4'), 3);
   assert.equal(parseCorrectOption('0'), null);
   assert.equal(parseCorrectOption('2.0'), null);
+});
+
+test('quiz stores the largest Telegram photo variant file_id', () => {
+  assert.equal(getLargestPhotoFileId([
+    { file_id: 'small' },
+    { file_id: 'large' },
+  ]), 'large');
+  assert.equal(getLargestPhotoFileId([]), null);
 });
 
 test('quiz share and leaderboard messages include links and participant scores', () => {

@@ -54,27 +54,38 @@ function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function launchBot() {
-  while (true) {
-    try {
-      await bot.telegram.deleteWebhook({ drop_pending_updates: true });
-      await bot.launch({ dropPendingUpdates: true });
-      console.log('✅ Telegram Bot ishga tushdi!');
-      return;
-    } catch (error) {
-      if (isTelegramConflict(error)) {
-        console.error('Telegram polling 409 Conflict oldi; 5 soniyadan keyin qayta uriniladi.');
-        await wait(5000);
-        continue;
-      }
+let isStopping = false;
 
-      console.error('Telegram Bot ishga tushmadi; Backend API ishlashda davom etadi:', error.message);
-      return;
+function stopBot(signal) {
+  isStopping = true;
+  try {
+    bot.stop(signal);
+  } catch (error) {
+    if (!/Bot is not running/.test(error.message)) {
+      console.error(`Telegram Bot to‘xtatilmadi (${signal}):`, error.message);
     }
+  }
+}
+
+async function launchBot() {
+  while (!isStopping) {
+    try {
+      await bot.launch({ dropPendingUpdates: false });
+      if (isStopping) return;
+      console.error('Telegram polling kutilmaganda to‘xtadi; 5 soniyadan keyin qayta ulanadi.');
+    } catch (error) {
+      if (isStopping) return;
+      if (isTelegramConflict(error)) {
+        console.error('Telegram polling 409 Conflict oldi; 5 soniyadan keyin qayta ulanadi.');
+      } else {
+        console.error('Telegram polling ishga tushmadi; 5 soniyadan keyin qayta uriniladi:', error.message);
+      }
+    }
+    if (!isStopping) await wait(5000);
   }
 }
 
 void launchBot();
 
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
+process.once('SIGINT', () => stopBot('SIGINT'));
+process.once('SIGTERM', () => stopBot('SIGTERM'));

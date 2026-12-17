@@ -42,6 +42,10 @@ async function sendNextQuizQuestion(bot, now = new Date()) {
 
   let pollSent = false;
   try {
+    if (question.image_file_id) {
+      await bot.telegram.sendPhoto(chatId, question.image_file_id);
+    }
+
     const pollMessage = await bot.telegram.sendPoll(
       chatId,
       question.question,

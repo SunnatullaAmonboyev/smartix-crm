@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS quiz_questions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   question TEXT NOT NULL CHECK (char_length(question) BETWEEN 1 AND 300),
+  image_file_id TEXT,
   options JSONB NOT NULL CHECK (
     jsonb_typeof(options) = 'array'
     AND jsonb_array_length(options) = 4
