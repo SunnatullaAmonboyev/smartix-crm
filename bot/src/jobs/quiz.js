@@ -3,6 +3,7 @@ const supabase = require('../config/supabase');
 const { getConfiguredGroupChat } = require('../utils/telegramDelivery');
 const {
   buildDailyLeaderboardMessage,
+  buildQuizDelivery,
   buildQuizShareMessage,
   getTashkentDate,
   isQuizSendTime,
@@ -42,13 +43,23 @@ async function sendNextQuizQuestion(bot, now = new Date()) {
 
   let pollSent = false;
   try {
+    const delivery = buildQuizDelivery(question.question, Boolean(question.image_file_id));
+
     if (question.image_file_id) {
-      await bot.telegram.sendPhoto(chatId, question.image_file_id);
+      if (delivery.photoCaption) {
+        await bot.telegram.sendPhoto(chatId, question.image_file_id, {
+          caption: delivery.photoCaption,
+        });
+      } else {
+        await bot.telegram.sendPhoto(chatId, question.image_file_id);
+      }
+    } else if (delivery.precedingMessage) {
+      await bot.telegram.sendMessage(chatId, delivery.precedingMessage);
     }
 
     const pollMessage = await bot.telegram.sendPoll(
       chatId,
-      question.question,
+      delivery.pollQuestion,
       question.options,
       {
         type: 'quiz',

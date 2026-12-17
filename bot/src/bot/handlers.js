@@ -8,7 +8,11 @@ const {
   sendPrivateMessage,
 } = require('../utils/telegramDelivery');
 const { normalizeAnswerKey, parseTestDuration } = require('../utils/testWizard');
-const { getLargestPhotoFileId, parseCorrectOption } = require('../utils/quiz');
+const {
+  getLargestPhotoFileId,
+  normalizeQuizQuestion,
+  parseCorrectOption,
+} = require('../utils/quiz');
 const {
   buildInlineQuizShareResult,
   getDailyQuizLeaderboard,
@@ -376,11 +380,12 @@ async function handleAdminWizardText(ctx, bot) {
   }
 
   if (wizard.step === 'quiz_question') {
-    if (!text || text.length > 300) {
-      await ctx.reply('Savol matni 1–300 belgi oralig‘ida bo‘lishi kerak. Qayta yuboring:');
+    const question = normalizeQuizQuestion(text);
+    if (!question) {
+      await ctx.reply('Savol matni 1–1000 belgi oralig‘ida bo‘lishi kerak. Qayta yuboring:');
       return true;
     }
-    wizard.question = text;
+    wizard.question = question;
     wizard.imageFileId = null;
     wizard.options = [];
     wizard.step = 'quiz_option';
@@ -583,7 +588,7 @@ function registerBotHandlers(bot) {
   bot.hears(QUIZ_ADD_BUTTON, async (ctx) => runQuizHandler(ctx, 'savol qo‘shish', async () => {
     if (!isAdminUser(ctx.from)) return;
     adminWizards.set(String(ctx.from.id), { step: 'quiz_question' });
-    await ctx.reply('Quiz savol matnini yoki caption yozilgan rasmni yuboring (1–300 belgi). Bekor qilish uchun /cancel yozing:');
+    await ctx.reply('Quiz savol matnini yoki caption yozilgan rasmni yuboring (1–1000 belgi). Bekor qilish uchun /cancel yozing:');
   }));
 
   bot.on('photo', async (ctx) => runQuizHandler(ctx, 'rasmli savol', async () => {
@@ -591,9 +596,9 @@ function registerBotHandlers(bot) {
     const wizard = adminWizards.get(String(ctx.from.id));
     if (wizard?.step !== 'quiz_question') return;
 
-    const caption = String(ctx.message.caption || '').trim();
-    if (!caption || caption.length > 300) {
-      await ctx.reply('Rasmga 1–300 belgilik savol captionini qo‘shib yuboring:');
+    const caption = normalizeQuizQuestion(ctx.message.caption);
+    if (!caption) {
+      await ctx.reply('Rasmga 1–1000 belgilik savol captionini qo‘shib yuboring:');
       return;
     }
 

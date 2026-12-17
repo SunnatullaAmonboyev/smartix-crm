@@ -1,3 +1,8 @@
+const MAX_QUIZ_QUESTION_LENGTH = 1000;
+const TELEGRAM_POLL_QUESTION_MAX_LENGTH = 300;
+const LONG_QUESTION_WITH_IMAGE_PROMPT = 'Rasmdagi savolning to‘g‘ri javobini tanlang:';
+const LONG_QUESTION_PROMPT = 'Yuqoridagi savolning to‘g‘ri javobini tanlang:';
+
 function getTashkentDate(date = new Date()) {
   return new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Tashkent' }).format(date);
 }
@@ -36,6 +41,33 @@ function getLargestPhotoFileId(photos) {
   return photos?.[photos.length - 1]?.file_id || null;
 }
 
+function normalizeQuizQuestion(value) {
+  const question = String(value || '').trim();
+  return question.length > 0 && question.length <= MAX_QUIZ_QUESTION_LENGTH
+    ? question
+    : null;
+}
+
+function buildQuizDelivery(question, hasImage) {
+  if (question.length <= TELEGRAM_POLL_QUESTION_MAX_LENGTH) {
+    return { photoCaption: null, precedingMessage: null, pollQuestion: question };
+  }
+
+  if (hasImage) {
+    return {
+      photoCaption: question,
+      precedingMessage: null,
+      pollQuestion: LONG_QUESTION_WITH_IMAGE_PROMPT,
+    };
+  }
+
+  return {
+    photoCaption: null,
+    precedingMessage: question,
+    pollQuestion: LONG_QUESTION_PROMPT,
+  };
+}
+
 function buildQuizShareMessage(groupLink) {
   return `${groupLink}\nTopa oldingizmi? Guruhlarga yuboring, ular ham topa olarmikan!`;
 }
@@ -49,11 +81,13 @@ function buildDailyLeaderboardMessage(date, entries) {
 }
 
 module.exports = {
+  buildQuizDelivery,
   buildDailyLeaderboardMessage,
   buildQuizShareMessage,
   getLargestPhotoFileId,
   getTashkentDate,
   isQuizSendTime,
   isWithinQuizHours,
+  normalizeQuizQuestion,
   parseCorrectOption,
 };

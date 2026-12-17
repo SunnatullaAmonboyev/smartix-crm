@@ -1,12 +1,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  buildQuizDelivery,
   buildDailyLeaderboardMessage,
   buildQuizShareMessage,
   getLargestPhotoFileId,
   getTashkentDate,
   isQuizSendTime,
   isWithinQuizHours,
+  normalizeQuizQuestion,
   parseCorrectOption,
 } = require('../src/utils/quiz');
 
@@ -35,6 +37,34 @@ test('quiz stores the largest Telegram photo variant file_id', () => {
     { file_id: 'large' },
   ]), 'large');
   assert.equal(getLargestPhotoFileId([]), null);
+});
+
+test('quiz questions are normalized and limited to 1000 characters', () => {
+  assert.equal(normalizeQuizQuestion('  Question  '), 'Question');
+  assert.equal(normalizeQuizQuestion('x'.repeat(1000)), 'x'.repeat(1000));
+  assert.equal(normalizeQuizQuestion(''), null);
+  assert.equal(normalizeQuizQuestion(' '.repeat(2)), null);
+  assert.equal(normalizeQuizQuestion('x'.repeat(1001)), null);
+});
+
+test('long quiz questions are delivered before polls using short poll prompts', () => {
+  const longQuestion = 'Q'.repeat(301);
+
+  assert.deepEqual(buildQuizDelivery('Short question', true), {
+    photoCaption: null,
+    precedingMessage: null,
+    pollQuestion: 'Short question',
+  });
+  assert.deepEqual(buildQuizDelivery(longQuestion, true), {
+    photoCaption: longQuestion,
+    precedingMessage: null,
+    pollQuestion: 'Rasmdagi savolning to‘g‘ri javobini tanlang:',
+  });
+  assert.deepEqual(buildQuizDelivery(longQuestion, false), {
+    photoCaption: null,
+    precedingMessage: longQuestion,
+    pollQuestion: 'Yuqoridagi savolning to‘g‘ri javobini tanlang:',
+  });
 });
 
 test('quiz share and leaderboard messages include links and participant scores', () => {
