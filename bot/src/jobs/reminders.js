@@ -266,7 +266,9 @@ async function sendWeeklyReports(bot) {
 }
 
 function startReminderJob(bot) {
-  cron.schedule(
+  const tasks = [];
+
+  tasks.push(cron.schedule(
     '0 9 * * *',
     async () => {
       try {
@@ -276,9 +278,9 @@ function startReminderJob(bot) {
       }
     },
     { timezone: 'Asia/Tashkent' }
-  );
+  ));
 
-  cron.schedule(
+  tasks.push(cron.schedule(
     '0 18 * * 0',
     async () => {
       try {
@@ -291,9 +293,9 @@ function startReminderJob(bot) {
       }
     },
     { timezone: 'Asia/Tashkent' }
-  );
+  ));
 
-  cron.schedule('* * * * *', async () => {
+  tasks.push(cron.schedule('* * * * *', async () => {
     try {
       const nowIso = new Date().toISOString();
       const { data: expiredTests, error: expiredError } = await supabase
@@ -325,9 +327,9 @@ function startReminderJob(bot) {
     } catch (error) {
       console.error('Test natija taymeri xatosi:', error.message);
     }
-  });
+  }));
 
-  cron.schedule(
+  tasks.push(cron.schedule(
     '0 21 28-31 * *',
     async () => {
       try {
@@ -376,7 +378,9 @@ function startReminderJob(bot) {
       }
     },
     { timezone: 'Asia/Tashkent' }
-  );
+  ));
+
+  return tasks;
 }
 
 module.exports = {

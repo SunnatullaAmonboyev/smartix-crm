@@ -170,20 +170,31 @@ async function getDailyQuizLeaderboard(date = getTashkentDate()) {
 }
 
 function startQuizJobs(bot) {
-  cron.schedule(
+  let quizSendRunning = false;
+  const tasks = [];
+
+  tasks.push(cron.schedule(
     '*/10 8-23 * * *',
     async () => {
+      if (quizSendRunning) {
+        console.warn('Avto-quiz sikli oldingisi tugamagani uchun o‘tkazib yuborildi.');
+        return;
+      }
+
+      quizSendRunning = true;
       try {
         const result = await sendNextQuizQuestion(bot);
         if (result.sent) console.log(`Quiz yuborildi (poll ${result.pollId})`);
       } catch (error) {
         console.error('Avto-quiz yuborish xatosi:', error.message);
+      } finally {
+        quizSendRunning = false;
       }
     },
     { timezone: 'Asia/Tashkent' }
-  );
+  ));
 
-  cron.schedule(
+  tasks.push(cron.schedule(
     '59 23 * * *',
     async () => {
       try {
@@ -194,7 +205,9 @@ function startQuizJobs(bot) {
       }
     },
     { timezone: 'Asia/Tashkent' }
-  );
+  ));
+
+  return tasks;
 }
 
 function buildInlineQuizShareResult(groupLink) {
