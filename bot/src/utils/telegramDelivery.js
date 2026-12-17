@@ -31,7 +31,7 @@ async function sendPrivateMessage(bot, chatId, text, options) {
   return bot.telegram.sendMessage(String(chatId), text, options);
 }
 
-async function getConfiguredGroupChatId(bot) {
+async function getConfiguredGroupChat(bot) {
   const chatId = String(process.env.TELEGRAM_GROUP_ID || '').trim();
   if (!chatId) throw new Error('TELEGRAM_GROUP_ID sozlanmagan');
 
@@ -39,6 +39,11 @@ async function getConfiguredGroupChatId(bot) {
   if (!chat || !['group', 'supergroup'].includes(chat.type)) {
     throw new Error('TELEGRAM_GROUP_ID faqat group yoki supergroup bo‘lishi kerak');
   }
+  return { chatId, chat };
+}
+
+async function getConfiguredGroupChatId(bot) {
+  const { chatId } = await getConfiguredGroupChat(bot);
   return chatId;
 }
 
@@ -135,6 +140,7 @@ module.exports = {
   broadcastDocument,
   broadcastMessage,
   deliverToPrivateUsers,
+  getConfiguredGroupChat,
   getAdminTelegramIds,
   getConfiguredGroupChatId,
   isAdminUser,

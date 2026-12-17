@@ -3,15 +3,29 @@ const supabase = require('../config/supabase');
 const { isTestAvailable } = require('../utils/testSchedule');
 const {
   broadcastMessage,
+  getConfiguredGroupChat,
   isAdminUser,
   sendPrivateMessage,
 } = require('../utils/telegramDelivery');
 const { normalizeAnswerKey, parseTestDuration } = require('../utils/testWizard');
+const { parseCorrectOption } = require('../utils/quiz');
+const {
+  buildInlineQuizShareResult,
+  getDailyQuizLeaderboard,
+  getGroupLink,
+} = require('../jobs/quiz');
 
 const testSessions = new Map();
 const adminWizards = new Map();
 const TEST_CREATE_BUTTON = '📝 Test tashkil etish';
 const BROADCAST_BUTTON = '📢 Xabar yuborish';
+const QUIZ_MENU_BUTTON = '🧠 Quiz bo‘limi';
+const QUIZ_ADD_BUTTON = '➕ Savol qo‘shish';
+const QUIZ_STATUS_BUTTON = '📊 Baza holati';
+const QUIZ_TOGGLE_ON_BUTTON = '▶️ Quizni yoqish';
+const QUIZ_TOGGLE_OFF_BUTTON = '⏸ To‘xtatish';
+const QUIZ_LEADERBOARD_BUTTON = '🏆 Bugungi reyting';
+const QUIZ_BACK_BUTTON = '⬅️ Asosiy menyu';
 const MINI_APP_BUTTON = '🚀 SMARTIX Mini App ni ochish';
 const GUEST_MESSAGE = 'Siz mehmon sifatida ro‘yxatga olindingiz, olimpiada va e’lonlar haqida xabar olib turasiz.';
 
@@ -361,13 +375,119 @@ async function handleAdminWizardText(ctx, bot) {
     return true;
   }
 
+  if (wizard.step === 'quiz_question') {
+    if (!text || text.length > 300) {
+      await ctx.reply('Savol matni 1–300 belgi oralig‘ida bo‘lishi kerak. Qayta yuboring:');
+      return true;
+    }
+    wizard.question = text;
+    wizard.options = [];
+    wizard.step = 'quiz_option';
+    await ctx.reply('1-variantni yuboring (1–100 belgi):');
+    return true;
+  }
+
+  if (wizard.step === 'quiz_option') {
+    if (!text || text.length > 100) {
+      await ctx.reply(`${wizard.options.length + 1}-variant 1–100 belgi oralig‘ida bo‘lishi kerak. Qayta yuboring:`);
+      return true;
+    }
+    wizard.options.push(text);
+    if (wizard.options.length < 4) {
+      await ctx.reply(`${wizard.options.length + 1}-variantni yuboring (1–100 belgi):`);
+      return true;
+    }
+    wizard.step = 'quiz_correct_option';
+    await ctx.reply('To‘g‘ri javob raqamini yuboring (1–4):');
+    return true;
+  }
+
+  if (wizard.step === 'quiz_correct_option') {
+    const correctOption = parseCorrectOption(text);
+    if (correctOption === null) {
+      await ctx.reply('To‘g‘ri javob 1, 2, 3 yoki 4 bo‘lishi kerak:');
+      return true;
+    }
+
+    const { error } = await supabase.from('quiz_questions').insert({
+      question: wizard.question,
+      options: wizard.options,
+      correct_option_id: correctOption,
+      created_by: telegramId,
+    });
+    if (error) throw error;
+
+    adminWizards.delete(telegramId);
+    await ctx.reply('✅ Savol quiz bazasiga saqlandi.');
+    return true;
+  }
+
   return false;
+}
+
+async function showQuizMenu(ctx) {
+  const { data, error } = await supabase
+    .from('quiz_settings')
+    .select('is_enabled')
+    .eq('id', true)
+    .single();
+  if (error) throw error;
+
+  const toggleButton = data.is_enabled ? QUIZ_TOGGLE_OFF_BUTTON : QUIZ_TOGGLE_ON_BUTTON;
+  await ctx.reply(
+    `🧠 Quiz bo‘limi\nAvto-quiz: ${data.is_enabled ? 'yoqilgan' : 'to‘xtatilgan'}`,
+    Markup.keyboard([
+      [QUIZ_ADD_BUTTON],
+      [QUIZ_STATUS_BUTTON],
+      [toggleButton],
+      [QUIZ_LEADERBOARD_BUTTON],
+      [QUIZ_BACK_BUTTON],
+    ]).resize()
+  );
 }
 
 function registerBotHandlers(bot) {
   bot.use(async (ctx, next) => {
-    if (ctx.chat?.type !== 'private') return;
+    const isQuizUpdate = Boolean(ctx.update?.poll_answer || ctx.update?.inline_query);
+    if (ctx.chat?.type !== 'private' && !isQuizUpdate) return;
     return next();
+  });
+
+  bot.on('poll_answer', async (ctx) => {
+    const pollAnswer = ctx.update.poll_answer;
+    const { data: quizPoll, error: pollError } = await supabase
+      .from('quiz_polls')
+      .select('poll_id')
+      .eq('poll_id', pollAnswer.poll_id)
+      .maybeSingle();
+    if (pollError) throw pollError;
+    if (!quizPoll) return;
+
+    if (pollAnswer.option_ids.length > 1) {
+      throw new Error('Quiz poll javobida bir nechta variant tanlangan');
+    }
+    const user = pollAnswer.user;
+    const fullName = [user.first_name, user.last_name].filter(Boolean).join(' ') || 'Foydalanuvchi';
+    const { error } = await supabase.rpc('record_quiz_answer', {
+      p_poll_id: pollAnswer.poll_id,
+      p_telegram_id: user.id,
+      p_option_id: pollAnswer.option_ids.length === 0 ? null : pollAnswer.option_ids[0],
+      p_full_name: fullName,
+      p_username: user.username || null,
+    });
+    if (error) throw error;
+  });
+
+  bot.on('inline_query', async (ctx) => {
+    if (ctx.inlineQuery.query.trim() !== 'quiz_share') {
+      await ctx.answerInlineQuery([]);
+      return;
+    }
+    const { chat } = await getConfiguredGroupChat(bot);
+    await ctx.answerInlineQuery(
+      [buildInlineQuizShareResult(getGroupLink(chat))],
+      { cache_time: 0, is_personal: true }
+    );
   });
 
   bot.start(async (ctx) => {
@@ -388,6 +508,7 @@ function registerBotHandlers(bot) {
             ? Markup.button.webApp(MINI_APP_BUTTON, appUrl)
             : MINI_APP_BUTTON],
           [TEST_CREATE_BUTTON],
+          [QUIZ_MENU_BUTTON],
           [BROADCAST_BUTTON],
         ]
       : [
@@ -419,6 +540,71 @@ function registerBotHandlers(bot) {
     if (!isAdminUser(ctx.from)) return;
     adminWizards.set(String(ctx.from.id), { step: 'broadcast' });
     await ctx.reply('Barcha bot foydalanuvchilari va belgilangan guruhga yuboriladigan xabarni yozing. Bekor qilish uchun /cancel:');
+  });
+
+  bot.hears(QUIZ_MENU_BUTTON, async (ctx) => {
+    if (!isAdminUser(ctx.from)) return;
+    await showQuizMenu(ctx);
+  });
+
+  bot.hears(QUIZ_ADD_BUTTON, async (ctx) => {
+    if (!isAdminUser(ctx.from)) return;
+    adminWizards.set(String(ctx.from.id), { step: 'quiz_question' });
+    await ctx.reply('Quiz savol matnini yuboring (1–300 belgi). Bekor qilish uchun /cancel yozing:');
+  });
+
+  bot.hears(QUIZ_STATUS_BUTTON, async (ctx) => {
+    if (!isAdminUser(ctx.from)) return;
+    const [
+      { count: pendingCount, error: pendingError },
+      { count: sentCount, error: sentError },
+    ] = await Promise.all([
+      supabase.from('quiz_questions').select('id', { count: 'exact', head: true }).eq('is_sent', false),
+      supabase.from('quiz_questions').select('id', { count: 'exact', head: true }).eq('is_sent', true),
+    ]);
+    if (pendingError) throw pendingError;
+    if (sentError) throw sentError;
+    await ctx.reply(`📊 Quiz bazasi holati:\n🕒 Navbatda: ${pendingCount || 0} ta\n✅ Yuborilgan: ${sentCount || 0} ta`);
+  });
+
+  bot.hears([QUIZ_TOGGLE_ON_BUTTON, QUIZ_TOGGLE_OFF_BUTTON], async (ctx) => {
+    if (!isAdminUser(ctx.from)) return;
+    const { data: setting, error: readError } = await supabase
+      .from('quiz_settings')
+      .select('is_enabled')
+      .eq('id', true)
+      .single();
+    if (readError) throw readError;
+
+    const isEnabled = !setting.is_enabled;
+    const { error: updateError } = await supabase
+      .from('quiz_settings')
+      .update({ is_enabled: isEnabled, updated_at: new Date().toISOString() })
+      .eq('id', true);
+    if (updateError) throw updateError;
+    await ctx.reply(`Avto-quiz ${isEnabled ? 'yoqildi' : 'to‘xtatildi'}.`);
+    await showQuizMenu(ctx);
+  });
+
+  bot.hears(QUIZ_LEADERBOARD_BUTTON, async (ctx) => {
+    if (!isAdminUser(ctx.from)) return;
+    const leaderboard = await getDailyQuizLeaderboard();
+    await ctx.reply(leaderboard.message);
+  });
+
+  bot.hears(QUIZ_BACK_BUTTON, async (ctx) => {
+    if (!isAdminUser(ctx.from)) return;
+    adminWizards.delete(String(ctx.from.id));
+    const appUrl = process.env.MINI_APP_URL || '';
+    const buttons = [
+      [appUrl.startsWith('https://')
+        ? Markup.button.webApp(MINI_APP_BUTTON, appUrl)
+        : MINI_APP_BUTTON],
+      [TEST_CREATE_BUTTON],
+      [QUIZ_MENU_BUTTON],
+      [BROADCAST_BUTTON],
+    ];
+    await ctx.reply('SMARTIX administrator menyusi.', Markup.keyboard(buttons).resize());
   });
 
   bot.on('text', async (ctx, next) => {

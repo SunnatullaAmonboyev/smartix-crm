@@ -12,6 +12,7 @@ const testRoutes = require('./routes/tests');
 
 const { registerBotHandlers } = require('./bot/handlers');
 const { startReminderJob } = require('./jobs/reminders');
+const { startQuizJobs } = require('./jobs/quiz');
 
 const app = express();
 app.use(cors());
@@ -36,6 +37,7 @@ app.use('/api/tests', testRoutes);
 // Bot va eslatma taymerini ulash
 registerBotHandlers(bot);
 startReminderJob(bot);
+startQuizJobs(bot);
 
 const PORT = process.env.API_PORT || 3000;
 app.listen(PORT, () => {
