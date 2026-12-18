@@ -385,7 +385,7 @@ export default function PortalApp({ role, initialPage = 'students', onLogout }) 
         showNotice('O‘quvchi ma’lumotlari saqlandi');
       }
     } catch (requestError) {
-      showNotice(requestError.message, true);
+      showNotice(requestError.message || 'O‘quvchini qo‘shib bo‘lmadi', true);
     } finally {
       setBusy(false);
     }
@@ -594,7 +594,7 @@ export default function PortalApp({ role, initialPage = 'students', onLogout }) 
       await loadData();
       showNotice('O‘quvchilar guruhga qo‘shildi');
     } catch (requestError) {
-      showNotice(requestError.message, true);
+      showNotice(requestError.message || 'O‘quvchilarni guruhga qo‘shib bo‘lmadi', true);
     } finally {
       setBusy(false);
     }

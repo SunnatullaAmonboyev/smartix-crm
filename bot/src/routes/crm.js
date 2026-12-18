@@ -549,8 +549,9 @@ router.post('/groups/:id/students', requireRole('admin', 'teacher'), async (req,
       restoredCount: (existing || []).filter((item) => item.status === 'left').length,
     });
   } catch (err) {
-    console.error('Guruhga o‘quvchi qo‘shish xatosi:', err.message);
-    res.status(500).json({ error: 'O‘quvchilarni guruhga qo‘shib bo‘lmadi' });
+    const reason = err?.message || String(err);
+    console.error('Guruhga o‘quvchi qo‘shish xatosi:', reason);
+    res.status(500).json({ error: `O‘quvchilarni guruhga qo‘shib bo‘lmadi: ${reason}` });
   }
 });
 
@@ -644,6 +645,7 @@ router.post('/students', requireRole('admin', 'teacher'), async (req, res) => {
       phone,
       school,
       grade,
+      birth_date,
       group_id,
       group_ids = [],
       contacts = [],
@@ -748,8 +750,9 @@ router.post('/students', requireRole('admin', 'teacher'), async (req, res) => {
 
     res.status(201).json({ student });
   } catch (err) {
+    const reason = err?.message || String(err);
     res.status(500).json({
-      error: 'O‘quvchini qo‘shib bo‘lmadi',
+      error: `O‘quvchini qo‘shib bo‘lmadi: ${reason}`,
     });
   }
 });
