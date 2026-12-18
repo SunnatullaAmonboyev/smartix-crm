@@ -743,7 +743,7 @@ export default function PortalApp({ role, initialPage = 'students', onLogout }) 
                                     await apiRequest(`/crm/students/${student.id}`, { method: 'DELETE' });
                                     await loadData();
                                     showNotice('O‘quvchi arxivlandi; tarixiy ma’lumotlari saqlandi');
-                                  } catch (requestError) { showNotice(requestError.message, true); }
+                                  } catch (requestError) { showNotice(requestError.message || 'O‘quvchini arxivlab bo‘lmadi', true); }
                                 }}><Archive size={16} /></button>}
                                 {isAdmin && student.status !== 'active' && <button className="portal-icon-button portal-edit-button" aria-label="Faollashtirish" title="Faollashtirish" onClick={async () => {
                                   try {

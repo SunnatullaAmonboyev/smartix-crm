@@ -832,25 +832,32 @@ router.put('/students/:id', requireRole('admin', 'teacher'), async (req, res) =>
 });
 
 router.delete('/students/:id', requireRole('admin'), async (req, res) => {
-  const { data: archived, error } = await supabase.rpc('archive_student', {
-    p_student_id: req.params.id,
-  });
+  try {
+    const { data: archived, error } = await supabase.rpc('archive_student', {
+      p_student_id: req.params.id,
+    });
 
-  if (error) {
-    return res.status(400).json({
-      error: 'O‘quvchini arxivlab bo‘lmadi',
+    if (error) {
+      return res.status(400).json({
+        error: `O‘quvchini arxivlab bo‘lmadi: ${error.message}`,
+      });
+    }
+    if (!archived) return res.status(404).json({ error: 'O‘quvchi topilmadi' });
+
+    await logAudit({
+      userId: req.user.id,
+      action: 'STUDENT_ARCHIVED',
+      entity: 'students',
+      entityId: req.params.id,
+    });
+
+    res.json({ archived: true });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    res.status(500).json({
+      error: `O‘quvchini arxivlab bo‘lmadi: ${reason}`,
     });
   }
-  if (!archived) return res.status(404).json({ error: 'O‘quvchi topilmadi' });
-
-  await logAudit({
-    userId: req.user.id,
-    action: 'STUDENT_ARCHIVED',
-    entity: 'students',
-    entityId: req.params.id,
-  });
-
-  res.json({ archived: true });
 });
 
 router.post('/students/:id/contacts', requireRole(
